@@ -1,0 +1,90 @@
+# gw config. Edits apply right away; no restart needed.
+#
+# To set up a server: fill in its block, delete `enabled = false`, store the secrets it
+# names with `gw secret set <name>`, then run `gw auth <server>`.
+# Never write a password or token in this file: only `secret:<name>`.
+
+idle_minutes = 10     # stop a server after this long unused
+confirm = "dialog"    # ask on screen before anything that sends, changes or deletes
+                      # "deny" = read-only gateway, "off" = never ask
+
+
+# --- Gmail + Calendar: one block per Google account --------------------------------
+# github.com/taylorwilsdon/google_workspace_mcp
+# Needs a Google Cloud OAuth client of type "Desktop app" (steps in README.md).
+
+[servers.google-personal]
+enabled = false
+skill = "gmail"
+command = "uvx"
+args = ["workspace-mcp==2.10.0", "--single-user", "--tools", "gmail", "calendar"]
+allow = ["get_gmail_*_content_batch"]
+auth = { tool = "start_google_auth", tool_args = { service_name = "Gmail", user_google_email = "YOU@gmail.com" } }
+[servers.google-personal.env]
+USER_GOOGLE_EMAIL = "YOU@gmail.com"
+WORKSPACE_MCP_PORT = "8101"           # sign-in port; different for each account
+GOOGLE_OAUTH_CLIENT_ID = "secret:google_client_id"
+GOOGLE_OAUTH_CLIENT_SECRET = "secret:google_client_secret"
+OAUTHLIB_INSECURE_TRANSPORT = "1"     # the sign-in redirect goes to localhost
+
+[servers.google-work]
+enabled = false
+skill = "gmail"
+command = "uvx"
+args = ["workspace-mcp==2.10.0", "--single-user", "--tools", "gmail", "calendar"]
+allow = ["get_gmail_*_content_batch"]
+auth = { tool = "start_google_auth", tool_args = { service_name = "Gmail", user_google_email = "YOU@work.com" } }
+[servers.google-work.env]
+USER_GOOGLE_EMAIL = "YOU@work.com"
+WORKSPACE_MCP_PORT = "8102"
+GOOGLE_OAUTH_CLIENT_ID = "secret:google_client_id"
+GOOGLE_OAUTH_CLIENT_SECRET = "secret:google_client_secret"
+OAUTHLIB_INSECURE_TRANSPORT = "1"
+
+# A third account: copy a block, rename it (google-other), use port 8103.
+
+
+# --- TickTick and ClickUp: their own hosted servers --------------------------------
+# No keys needed. `gw auth ticktick` / `gw auth clickup` opens the browser to sign in.
+
+[servers.ticktick]
+enabled = false
+command = "npx"
+args = ["-y", "mcp-remote@0.18.1", "https://mcp.ticktick.com"]
+
+[servers.clickup]
+enabled = false
+command = "npx"
+args = ["-y", "mcp-remote@0.18.1", "https://mcp.clickup.com/mcp"]
+
+# If ClickUp's own server refuses the sign-in or limits you, use a personal API token
+# (ClickUp > Settings > Apps) with this community server instead:
+# [servers.clickup]
+# command = "npx"
+# args = ["-y", "@nazruden/clickup-server@1.1.5"]
+# env = { CLICKUP_PERSONAL_TOKEN = "secret:clickup_token" }
+
+
+# --- Apify: hosted ------------------------------------------------------------------
+# Token: Apify Console > Settings > API & Integrations. Runs cost money, so they ask.
+
+[servers.apify]
+enabled = false
+url = "https://mcp.apify.com"
+bearer = "secret:apify_token"
+allow = ["get-actor-run", "fetch-actor-mcp-tool-list"]
+
+
+# --- YouTube ------------------------------------------------------------------------
+# Needs a second Google OAuth client, of type "Web application", with the redirect URI
+# http://localhost:31415/oauth2callback
+
+[servers.youtube]
+enabled = false
+command = "npx"
+args = ["-y", "@mrsknetwork/ytmcp@1.0.14"]
+allow = ["list_comment_replies"]
+auth = { tool = "list_subscriptions", tool_args = { mine = true } }
+[servers.youtube.env]
+GOOGLE_CLIENT_ID = "secret:youtube_client_id"
+GOOGLE_CLIENT_SECRET = "secret:youtube_client_secret"
