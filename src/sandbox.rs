@@ -19,7 +19,7 @@ use anyhow::{Context, Result, bail};
 use crate::config::{Config, Server, resolve, safe_relative, valid_id};
 use crate::home::GwHome;
 use crate::vault::{Blob, Vault};
-use crate::{keystore, passphrase};
+use crate::{keystore, passphrase, trust};
 
 const MAX_FILE: u64 = 256 * 1024;
 const MAX_FILES: usize = 200;
@@ -40,6 +40,8 @@ pub struct Launch {
     pub env: Vec<(String, String)>,
     pub bearer: Option<String>,
     pub headers: Vec<(String, String)>,
+    /// Stored browser sign-in, if there is one.
+    pub login: Option<String>,
 }
 
 pub struct Sandbox {
@@ -54,16 +56,15 @@ pub struct Sandbox {
     _lock: File,
 }
 
-/// `None` when there is no vault yet (fine for servers that need no secrets).
-fn open_vault(home: &GwHome) -> Result<Option<Vault>> {
+pub fn open_vault(home: &GwHome) -> Result<Vault> {
     if !Vault::exists(home) {
-        return Ok(None);
+        bail!("gw isn't set up yet; run `gw setup`");
     }
     let keys = keystore::default_store()?;
-    Vault::open(home, keys.as_ref(), passphrase::without_prompt).map(Some)
+    Vault::open(home, keys.as_ref(), passphrase::without_prompt)
 }
 
-/// Unlock secrets and prepare the HOME folder. Blocking.
+/// Check it is approved, unlock its secrets and prepare its HOME folder. Blocking.
 pub fn prepare(home: &GwHome, config: &Config, id: &str, server: &Server) -> Result<Launch> {
     home.ensure()?;
     // Take the lock before reading the vault, so the files read are the latest.
@@ -72,11 +73,8 @@ pub fn prepare(home: &GwHome, config: &Config, id: &str, server: &Server) -> Res
         None => Some(lock(home, id)?),
     };
     let mut vault = open_vault(home)?;
-    if vault.is_none() && server.needs_secrets() {
-        bail!("{id} needs secrets but there is no vault yet (run `gw vault init`)");
-    }
-    let empty = BTreeMap::new();
-    let secrets = vault.as_ref().map_or(&empty, |v| &v.data.secrets);
+    trust::check(config, id, server, &mut vault)?;
+    let secrets = &vault.data.secrets;
 
     let mut launch = Launch {
         sandbox: None,
@@ -87,6 +85,7 @@ pub fn prepare(home: &GwHome, config: &Config, id: &str, server: &Server) -> Res
             .map(|b| resolve(b, secrets))
             .transpose()?,
         headers: resolve_all(&server.headers, secrets)?,
+        login: vault.data.logins.get(id).cloned(),
     };
     let Some(lock) = lock else {
         return Ok(launch);
@@ -99,7 +98,7 @@ pub fn prepare(home: &GwHome, config: &Config, id: &str, server: &Server) -> Res
         id: id.to_owned(),
         dir: home.run().join(id),
         seeded: server.files.keys().cloned().collect(),
-        saved: stored_files(vault.as_ref(), id),
+        saved: stored_files(&vault, id),
         _lock: lock,
     };
     // Left over from a crash: it may hold a token refreshed after the last save.
@@ -108,8 +107,7 @@ pub fn prepare(home: &GwHome, config: &Config, id: &str, server: &Server) -> Res
             .save()
             .context("recovering files from a previous run")?;
         sandbox.wipe()?;
-        vault = open_vault(home)?;
-        sandbox.saved = stored_files(vault.as_ref(), id);
+        sandbox.saved = stored_files(&open_vault(home)?, id);
     }
     make_dir(&sandbox.dir.join("tmp"))?;
     for (path, blob) in &sandbox.saved {
@@ -145,7 +143,7 @@ pub fn recover_all(home: &GwHome, config: &Config) {
                     .get(&id)
                     .map(|s| s.files.keys().cloned().collect())
                     .unwrap_or_default(),
-                saved: stored_files(vault.as_ref(), &id),
+                saved: stored_files(&vault, &id),
                 _lock: lock,
             };
             sandbox.save()?;
@@ -172,12 +170,7 @@ impl Sandbox {
         if found.is_empty() {
             return Ok(());
         }
-        let Some(mut vault) = open_vault(&self.home)? else {
-            bail!(
-                "{} wrote files that can't be kept without a vault (run `gw vault init`)",
-                self.id
-            );
-        };
+        let mut vault = open_vault(&self.home)?;
         vault.modify(|data| {
             let files = data.files.entry(self.id.clone()).or_default();
             files.extend(found.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -203,10 +196,8 @@ impl Sandbox {
     }
 }
 
-fn stored_files(vault: Option<&Vault>, id: &str) -> BTreeMap<String, Blob> {
-    vault
-        .and_then(|v| v.data.files.get(id).cloned())
-        .unwrap_or_default()
+fn stored_files(vault: &Vault, id: &str) -> BTreeMap<String, Blob> {
+    vault.data.files.get(id).cloned().unwrap_or_default()
 }
 
 fn resolve_all(

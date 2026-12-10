@@ -23,10 +23,15 @@ def call(name, args):
         time.sleep(30)
     if name == "get_crash":
         os._exit(1)
+    if name == "get_ask":
+        print(json.dumps({"jsonrpc": "2.0", "id": "q1", "method": "elicitation/create", "params": {
+            "mode": "form", "message": "Send it?", "requestedSchema": {"type": "object", "properties": {
+                "approval_choice": {"type": "string", "enum": ["ALLOW_ONCE", "DENY_ONCE"]}}}}}), flush=True)
+        return json.loads(sys.stdin.readline())["result"]
     return f"did {name}"
 
 
-names = ["get_info", "get_refresh", "get_slow", "get_crash", "send_thing", "delete_everything"]
+names = ["get_info", "get_refresh", "get_slow", "get_crash", "get_ask", "send_thing", "delete_everything"]
 for line in sys.stdin:
     m = json.loads(line)
     if "id" not in m:

@@ -1,27 +1,33 @@
-//! gw: a lazy MCP gateway. MCP servers and skills stay behind a few meta-tools, and
-//! every secret lives in one encrypted, portable vault.
+//! gw: all your apps for every AI agent, behind one small gateway. Nothing loads until
+//! asked for, and every secret lives in one encrypted, portable vault.
 
+mod agents;
 mod audit;
 mod bundle;
+mod catalog;
 mod config;
 mod downstream;
 mod gateway;
 mod home;
+mod human;
 mod index;
 mod keystore;
+mod login;
 mod manage;
 mod passphrase;
 mod policy;
 mod sandbox;
 mod service;
 mod skills;
+mod trust;
 mod tui;
 mod vault;
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 
-use anyhow::{Result, bail, ensure};
+use age::secrecy::ExposeSecret;
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use zeroize::Zeroizing;
 
@@ -32,7 +38,7 @@ use vault::{UnlockedWith, Vault};
 #[command(
     name = "gw",
     version,
-    about = "Lazy MCP gateway with an encrypted vault"
+    about = "All your apps for every AI agent, silent until asked"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -41,48 +47,67 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Manage the encrypted vault (~/.gw/vault.gw)
-    #[command(subcommand)]
-    Vault(VaultCmd),
-    /// Manage named secrets stored in the vault
+    /// Get started: create the vault and connect your AI agents
+    Setup {
+        /// Don't touch any AI agent's settings
+        #[arg(long)]
+        no_agents: bool,
+    },
+    /// List or search the apps you can add by name
+    Apps { query: Vec<String> },
+    /// Add an app by name, or any MCP server by URL or command
+    Add(manage::Add),
+    /// Remove an app and its sign-in
+    Remove { server: String },
+    /// Sign in to an app again
+    Auth { server: String },
+    /// Show what is set up, what is running, and what needs attention
+    Status,
+    /// Open the terminal UI
+    Tui,
+    /// Instructions for AI agents
+    Guide,
+    /// Connect gw to every AI agent on this machine
+    Agents {
+        /// Disconnect instead
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Manage API keys and other secrets
     #[command(subcommand)]
     Secret(SecretCmd),
-    /// Write a starter config and skills to ~/.gw (keeps existing files)
-    Init,
-    /// Sign in to a server; its tokens go into the vault
-    Auth { server: String },
-    /// Refresh the searchable tool list of one server, or all
+    /// Manage the encrypted vault
+    #[command(subcommand)]
+    Vault(VaultCmd),
+    /// Refresh the searchable tool list of one app, or all
     Index { server: Option<String> },
-    /// Show the service and its servers
-    Status,
-    /// Stop one server, or the whole service
+    /// Stop one app, or the whole service
     Stop { server: Option<String> },
-    /// What MCP clients run: connects them to the service, starting it if needed
+    /// What AI agents run to connect (starts the service if needed)
     Stdio,
     /// Run the service in the foreground (normally started for you)
+    #[command(hide = true)]
     Serve {
         #[arg(long)]
         detach: bool,
     },
-    /// Open the terminal UI
-    Tui,
 }
 
 #[derive(Subcommand)]
 enum VaultCmd {
-    /// Create a new vault protected by a passphrase
-    Init,
-    /// Unlock with the passphrase and cache the key in the OS keychain
-    Unlock,
-    /// Remove the cached key; the next use asks for the passphrase
-    Lock,
-    /// Show where the vault is and what it holds (names only)
-    Status,
-    /// Change the passphrase (also generates a new key and drops old backups)
+    /// Get a new recovery code (the old one stops working)
+    Recovery,
+    /// Use a passphrase of your own instead of a recovery code
     Passwd,
-    /// Write a bundle (vault + config + skills) to move to another machine
+    /// Open the vault with your recovery code, and keep it open on this computer
+    Unlock,
+    /// Make this computer ask for the recovery code again
+    Lock,
+    /// Show where the vault is and what it holds (never values)
+    Status,
+    /// Write everything to one file, to move to another computer (stays encrypted)
     Export { file: PathBuf },
-    /// Restore a bundle made with `gw vault export`
+    /// Restore a file made with `gw vault export`
     Import {
         file: PathBuf,
         /// Replace an existing vault (current files are moved to backups/)
@@ -93,9 +118,17 @@ enum VaultCmd {
 
 #[derive(Subcommand)]
 enum SecretCmd {
-    /// Store a secret (value is read from a hidden prompt, or from stdin when piped)
-    Set { name: String },
-    /// Print a secret's value
+    /// Store a secret. Asks the person for the value in a window or terminal
+    Set {
+        name: String,
+        /// Read the value from standard input instead
+        #[arg(long)]
+        stdin: bool,
+        /// Read the value from a file instead
+        #[arg(long, conflicts_with = "stdin")]
+        file: Option<PathBuf>,
+    },
+    /// Print a secret's value, if the person allows it
     Get { name: String },
     /// List secret names
     List,
@@ -112,20 +145,24 @@ fn main() {
 
 fn run(cli: Cli) -> Result<()> {
     let home = GwHome::resolve()?;
+    let rt = manage::runtime;
     match cli.command {
-        Command::Vault(cmd) => vault_cmd(&home, cmd),
-        Command::Secret(cmd) => secret_cmd(&home, cmd),
-        Command::Init => manage::init(&home),
-        Command::Auth { server } => manage::runtime()?.block_on(manage::auth(&home, &server)),
-        Command::Index { server } => {
-            manage::runtime()?.block_on(manage::index(&home, server.as_deref()))
-        }
+        Command::Setup { no_agents } => manage::setup(&home, !no_agents),
+        Command::Apps { query } => manage::list_apps(&home, &query.join(" ")),
+        Command::Add(args) => rt()?.block_on(manage::add(&home, args)),
+        Command::Remove { server } => manage::remove(&home, &server),
+        Command::Auth { server } => rt()?.block_on(manage::auth(&home, &server)),
         Command::Status => manage::status(&home),
+        Command::Tui => tui::run(&home),
+        Command::Guide => manage::guide(&home),
+        Command::Agents { remove } => agents::run(remove),
+        Command::Secret(cmd) => secret_cmd(&home, cmd),
+        Command::Vault(cmd) => vault_cmd(&home, cmd),
+        Command::Index { server } => rt()?.block_on(manage::index(&home, server.as_deref())),
         Command::Stop { server } => manage::stop(&home, server.as_deref()),
         Command::Stdio => service::stdio(&home),
         Command::Serve { detach: true } => service::spawn_detached(&home),
-        Command::Serve { detach: false } => manage::runtime()?.block_on(service::run(&home)),
-        Command::Tui => tui::run(&home),
+        Command::Serve { detach: false } => rt()?.block_on(service::run(&home)),
     }
 }
 
@@ -137,73 +174,44 @@ fn open(home: &GwHome) -> Result<Vault> {
 fn vault_cmd(home: &GwHome, cmd: VaultCmd) -> Result<()> {
     let keys = keystore::default_store()?;
     match cmd {
-        VaultCmd::Init => {
-            ensure!(
-                !Vault::exists(home),
-                "a vault already exists at {}",
-                home.vault().display()
-            );
-            let pass = passphrase::new("GW_PASSPHRASE")?;
-            Vault::init(home, keys.as_ref(), &pass)?;
-            println!("Created {}", home.vault().display());
-            println!("Key cached in: {}", keys.name());
-            println!(
-                "Keep the passphrase somewhere safe: it is the only way to open this vault on another machine."
-            );
-        }
-        VaultCmd::Unlock => {
-            let v = Vault::open(home, keys.as_ref(), passphrase::existing)?;
-            match v.unlocked_with {
-                UnlockedWith::CachedKey => println!("Already unlocked ({}).", keys.name()),
-                UnlockedWith::Passphrase => println!("Unlocked; key cached in {}.", keys.name()),
-            }
-        }
-        VaultCmd::Lock => {
-            if vault::forget_cached_key(home, keys.as_ref())? {
-                println!("Cached key removed from {}.", keys.name());
-            } else {
-                println!("No cached key found.");
-            }
-        }
+        VaultCmd::Recovery => manage::new_recovery_code(home)?,
+        VaultCmd::Passwd => manage::change_passphrase(home)?,
+        VaultCmd::Unlock => match open(home)?.unlocked_with {
+            UnlockedWith::CachedKey => println!("Already open ({}).", keys.name()),
+            UnlockedWith::Passphrase => println!("Open; key kept in {}.", keys.name()),
+        },
+        VaultCmd::Lock => match vault::forget_cached_key(home, keys.as_ref())? {
+            true => println!("Locked: key removed from {}.", keys.name()),
+            false => println!("It was already locked."),
+        },
         VaultCmd::Status => {
-            println!("home:        {}", home.root().display());
-            println!(
-                "vault:       {} ({})",
-                home.vault().display(),
-                if Vault::exists(home) {
-                    "exists"
-                } else {
-                    "missing"
-                }
-            );
+            println!("folder:      {}", home.root().display());
+            if !Vault::exists(home) {
+                println!("vault:       none yet (run `gw setup`)");
+                return Ok(());
+            }
             let cached = vault::has_cached_key(home, keys.as_ref())?;
-            println!(
-                "key cache:   {} ({})",
-                keys.name(),
-                if cached { "unlocked" } else { "locked" }
-            );
+            let state = if cached { "open" } else { "locked" };
+            println!("vault:       {} ({state})", home.vault().display());
+            println!("key kept in: {}", keys.name());
             println!("backups:     {}", vault::list_backups(home)?.len());
-            // Only show contents when that needs no prompt.
-            if cached && Vault::exists(home) {
+            // Only when that needs no question.
+            if cached {
                 let v = Vault::open(home, keys.as_ref(), || bail!("locked"))?;
                 println!("secrets:     {}", v.data.secrets.len());
-                println!("token files: {} server(s)", v.data.files.len());
+                println!("sign-ins:    {}", v.data.logins.len() + v.data.files.len());
+                let saved = if v.data.recovery_saved {
+                    "saved"
+                } else {
+                    "NOT saved: run `gw vault recovery`"
+                };
+                println!("recovery:    {saved}");
             }
-        }
-        VaultCmd::Passwd => {
-            let mut v = Vault::open(home, keys.as_ref(), passphrase::existing)?;
-            if v.unlocked_with == UnlockedWith::CachedKey {
-                // Changing the passphrase should prove you know the current one.
-                v = Vault::open(home, &keystore::NoKeyStore, passphrase::existing)?;
-            }
-            let pass = passphrase::new("GW_NEW_PASSPHRASE")?;
-            v.rekey(keys.as_ref(), &pass)?;
-            println!("Passphrase changed and vault re-keyed; old backups deleted.");
         }
         VaultCmd::Export { file } => {
             let names = bundle::export(home, &file)?;
             println!("Wrote {} ({})", file.display(), names.join(", "));
-            println!("On the other machine: `gw vault import <file>`, then `gw vault unlock`.");
+            println!("On the other computer: `gw vault import FILE`, then `gw vault unlock`.");
         }
         VaultCmd::Import { file, force } => {
             let names = bundle::import(home, &file, force)?;
@@ -212,7 +220,7 @@ fn vault_cmd(home: &GwHome, cmd: VaultCmd) -> Result<()> {
                 names.len(),
                 home.root().display()
             );
-            println!("Run `gw vault unlock` to cache the key on this machine.");
+            println!("Now run `gw vault unlock` with your recovery code.");
         }
     }
     Ok(())
@@ -230,40 +238,47 @@ fn valid_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn read_secret_value(name: &str) -> Result<Zeroizing<String>> {
-    let value = if std::io::stdin().is_terminal() {
-        Zeroizing::new(rpassword::prompt_password(format!("Value for {name}: "))?)
-    } else {
-        let mut s = Zeroizing::new(String::new());
-        std::io::stdin().read_to_string(&mut s)?;
-
-        Zeroizing::new(s.trim_end_matches(['\r', '\n']).to_owned())
-    };
-    ensure!(!value.is_empty(), "empty value");
-    Ok(value)
-}
-
 fn secret_cmd(home: &GwHome, cmd: SecretCmd) -> Result<()> {
     match cmd {
-        SecretCmd::Set { name } => {
+        SecretCmd::Set { name, stdin, file } => {
             valid_name(&name)?;
             let mut v = open(home)?;
-            let value = read_secret_value(&name)?;
-            let replaced = v.modify(|d| Ok(d.secrets.insert(name.clone(), value.to_string())))?;
-            println!(
-                "{} secret {name}.",
-                if replaced.is_some() {
-                    "Updated"
-                } else {
-                    "Stored"
-                }
-            );
+            let value = Zeroizing::new(if let Some(file) = file {
+                std::fs::read_to_string(&file)
+                    .with_context(|| format!("reading {}", file.display()))?
+            } else if stdin {
+                let mut s = String::new();
+                std::io::stdin().read_to_string(&mut s)?;
+                s
+            } else {
+                human::secret(&format!("Value for {name}"))
+                    .context("no value given")?
+                    .expose_secret()
+                    .to_owned()
+            });
+            let value = value.trim_end_matches(['\r', '\n']);
+            ensure!(!value.is_empty(), "empty value");
+            let replaced = v.modify(|d| Ok(d.secrets.insert(name.clone(), value.to_owned())))?;
+            let done = if replaced.is_some() {
+                "Updated"
+            } else {
+                "Stored"
+            };
+            println!("{done} secret {name}.");
         }
         SecretCmd::Get { name } => {
             let v = open(home)?;
             let Some(value) = v.data.secrets.get(&name) else {
                 bail!("no secret named {name}");
             };
+            // Agents can run this too, and what they read leaves the machine.
+            let ask = format!(
+                "Reveal the secret \u{201c}{name}\u{201d}?\n\nThe program or AI agent that asked will be able to read it."
+            );
+            ensure!(
+                human::approve(&ask) == human::Answer::Approved,
+                "not approved"
+            );
             let mut out = std::io::stdout().lock();
             out.write_all(value.as_bytes())?;
             if out.is_terminal() {
@@ -271,8 +286,7 @@ fn secret_cmd(home: &GwHome, cmd: SecretCmd) -> Result<()> {
             }
         }
         SecretCmd::List => {
-            let v = open(home)?;
-            for name in v.data.secrets.keys() {
+            for name in open(home)?.data.secrets.keys() {
                 println!("{name}");
             }
         }

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::home::GwHome;
 
@@ -36,10 +36,10 @@ impl Default for Config {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ConfirmMode {
-    /// Ask the person with a native dialog.
+    /// Ask the person.
     Dialog,
     /// Refuse anything that would need confirmation (read-only gateway).
     Deny,
@@ -47,7 +47,7 @@ pub enum ConfirmMode {
     Off,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Server {
     pub enabled: Option<bool>,
@@ -65,6 +65,8 @@ pub struct Server {
     pub url: Option<String>,
     pub bearer: Option<String>,
     pub headers: BTreeMap<String, String>,
+    /// Only for services that need more than plain browser sign-in.
+    pub oauth: Option<Oauth>,
 
     // Rules: tool name patterns (`*` allowed). deny > confirm > allow > automatic.
     pub allow: Vec<String>,
@@ -76,8 +78,21 @@ pub struct Server {
     pub auth: Option<Auth>,
 }
 
+/// Extras for browser sign-in to a remote server.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Oauth {
+    /// `secret:<name>` holding the app's client id (and secret), for services that don't
+    /// register gw automatically.
+    pub client: Option<String>,
+    /// Permissions to ask for. Empty: whatever the service suggests.
+    pub scopes: Vec<String>,
+    /// Fixed local port for the redirect, if the app was registered with one.
+    pub port: Option<u16>,
+}
+
 /// How `gw auth <server>` signs in. Without this, it starts the server and waits.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Auth {
     /// Run this command in the server's HOME (for example `npx some-server auth`)...
@@ -93,14 +108,25 @@ impl Server {
         self.enabled.unwrap_or(true)
     }
 
-    pub fn needs_secrets(&self) -> bool {
-        !self.files.is_empty()
-            || self
-                .env
-                .values()
-                .chain(self.headers.values())
-                .chain(&self.bearer)
-                .any(|v| v.starts_with(SECRET_PREFIX))
+    /// Names of the secrets this server receives.
+    pub fn secret_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self
+            .env
+            .values()
+            .chain(self.headers.values())
+            .chain(self.files.values())
+            .chain(&self.bearer)
+            .chain(self.oauth.iter().filter_map(|o| o.client.as_ref()))
+            .filter_map(|v| v.strip_prefix(SECRET_PREFIX))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// A remote server without a token signs in through the browser.
+    pub fn uses_browser(&self) -> bool {
+        self.url.is_some() && self.bearer.is_none() && self.headers.is_empty()
     }
 
     fn validate(&self) -> Result<()> {
@@ -109,11 +135,10 @@ impl Server {
             "set exactly one of `command` (local) or `url` (remote)"
         );
         if let Some(url) = &self.url {
-            let local = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
-                .iter()
-                .any(|p| url.starts_with(p));
+            let parsed = url::Url::parse(url).context("`url` is not a valid address")?;
+            let local = matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
             ensure!(
-                url.starts_with("https://") || local,
+                parsed.scheme() == "https" || (parsed.scheme() == "http" && local),
                 "`url` must use https (plain http would leak the token)"
             );
         }
@@ -126,6 +151,12 @@ impl Server {
             ensure!(
                 !arg.contains(SECRET_PREFIX),
                 "secrets can't go in `args` (visible to other programs); use `env` or `files`"
+            );
+        }
+        if let Some(client) = self.oauth.as_ref().and_then(|o| o.client.as_ref()) {
+            ensure!(
+                client.starts_with(SECRET_PREFIX),
+                "`oauth.client` must be `secret:<name>`"
             );
         }
         for (path, value) in &self.files {
@@ -192,6 +223,74 @@ impl Config {
     }
 }
 
+const HEADER: &str = include_str!("../templates/config.toml");
+
+/// Change `config.toml`, keeping comments and layout. Nothing is written unless the
+/// result is a valid config.
+pub fn edit(
+    home: &GwHome,
+    change: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>,
+) -> Result<()> {
+    home.ensure()?;
+    // An agent may well run several `gw add` at once.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(home.root().join("config.lock"))?;
+    lock.lock()?;
+    let path = home.config();
+    let text = match std::fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => HEADER.to_owned(),
+        other => other.with_context(|| format!("reading {}", path.display()))?,
+    };
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .with_context(|| format!("in {}", path.display()))?;
+    change(&mut doc)?;
+    let text = doc.to_string();
+    Config::parse(&text)?;
+    crate::vault::atomic_write(&path, text.as_bytes())
+}
+
+/// Add or replace `[servers.<id>]`.
+pub fn set_server(home: &GwHome, id: &str, server: &toml::Table) -> Result<()> {
+    ensure!(
+        valid_id(id),
+        "name {id:?} may only use letters, digits, '-' and '_'"
+    );
+    // Through TOML text, the one form both libraries share.
+    let mut root = toml::Table::new();
+    root.insert(id.to_owned(), toml::Value::Table(server.clone()));
+    let block: toml_edit::DocumentMut = toml::to_string(&root)?.parse()?;
+    edit(home, |doc| {
+        let servers = doc
+            .entry("servers")
+            .or_insert_with(|| {
+                let mut t = toml_edit::Table::new();
+                t.set_implicit(true);
+                toml_edit::Item::Table(t)
+            })
+            .as_table_mut()
+            .context("`servers` in config.toml is not a table")?;
+        let item = block.get(id).context("empty server")?;
+        servers.insert(id, item.clone());
+        Ok(())
+    })
+}
+
+/// Returns whether it was there.
+pub fn remove_server(home: &GwHome, id: &str) -> Result<bool> {
+    let mut found = false;
+    edit(home, |doc| {
+        if let Some(servers) = doc.get_mut("servers").and_then(|s| s.as_table_mut()) {
+            found = servers.remove(id).is_some();
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
 /// Replace `secret:<name>` with the secret's value; other values pass through.
 pub fn resolve(value: &str, secrets: &BTreeMap<String, String>) -> Result<String> {
     match value.strip_prefix(SECRET_PREFIX) {
@@ -224,7 +323,7 @@ mod tests {
         assert_eq!(c.idle_minutes, 10);
         assert_eq!(c.enabled().count(), 1);
         assert!(c.server("off").is_err());
-        assert!(c.server("clickup").unwrap().needs_secrets());
+        assert_eq!(c.server("clickup").unwrap().secret_names(), ["clickup"]);
 
         let secrets = BTreeMap::from([("clickup".to_string(), "pk".to_string())]);
         assert_eq!(resolve("secret:clickup", &secrets).unwrap(), "pk");
@@ -233,10 +332,42 @@ mod tests {
     }
 
     #[test]
-    fn starter_config_is_valid_and_all_off() {
-        let c = Config::parse(include_str!("../templates/config.toml")).unwrap();
-        assert_eq!(c.servers.len(), 6);
-        assert_eq!(c.enabled().count(), 0);
+    fn editing_keeps_comments_and_refuses_bad_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = GwHome::at(dir.path());
+        let table = |s: &str| s.parse::<toml::Table>().unwrap();
+        set_server(
+            &home,
+            "a",
+            &table("url = \"https://a.com\"\n[oauth]\nscopes = [\"x\"]"),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(home.config()).unwrap();
+        assert!(text.starts_with("# gw config"), "{text}");
+        assert!(text.contains("[servers.a]"), "{text}");
+        std::fs::write(
+            home.config(),
+            format!("{text}\n# my note\n[servers.b]\ncommand = \"x\" # why\n"),
+        )
+        .unwrap();
+
+        set_server(&home, "a", &table("url = \"https://a2.com\"")).unwrap();
+        let text = std::fs::read_to_string(home.config()).unwrap();
+        assert!(
+            text.contains("# my note") && text.contains("# why"),
+            "{text}"
+        );
+        let c = Config::load(&home).unwrap();
+        assert_eq!(c.servers["a"].url.as_deref(), Some("https://a2.com"));
+        assert!(c.servers["a"].oauth.is_none());
+
+        assert!(set_server(&home, "c", &table("url = \"http://a.com\"")).is_err());
+        assert!(set_server(&home, "../c", &table("url = \"https://a.com\"")).is_err());
+        assert_eq!(std::fs::read_to_string(home.config()).unwrap(), text);
+
+        assert!(remove_server(&home, "a").unwrap());
+        assert!(!remove_server(&home, "a").unwrap());
+        assert_eq!(Config::load(&home).unwrap().servers.len(), 1);
     }
 
     #[test]
@@ -249,6 +380,8 @@ mod tests {
             "[servers.a]\ncommand = \"a\"\nfiles = { \"../x\" = \"secret:k\" }",
             "[servers.a]\ncommand = \"a\"\nfiles = { \"/x\" = \"secret:k\" }",
             "[servers.a]\nurl = \"http://example.com\"",
+            "[servers.a]\nurl = \"http://localhost.example.com\"",
+            "[servers.a]\nurl = \"nonsense\"",
             "[servers.a]\ncommand = \"a\"\ntypo = 1",
         ] {
             assert!(Config::parse(bad).is_err(), "should reject: {bad}");

@@ -11,19 +11,22 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use process_wrap::tokio::{CommandWrap, ProcessGroup};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, Implementation,
-    JsonObject, Tool,
+    CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, ElicitRequestParams,
+    ElicitResult, ElicitationAction, ErrorData, Implementation, JsonObject, ProtocolVersion, Tool,
 };
-use rmcp::service::RunningService;
+use rmcp::service::{ClientInitializeError, RequestContext, RunningService};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
-use rmcp::{Peer, RoleClient, serve_client};
+use rmcp::{ClientHandler, ClientLifecycleMode, ClientServiceExt, RoleClient, serve_client};
+use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::config::{Config, Server};
 use crate::home::GwHome;
+use crate::human::{self, Answer};
 use crate::index::Index;
 use crate::sandbox::{self, Launch, Sandbox};
+use crate::{login, trust};
 
 const START_TIMEOUT: u64 = 90; // the first `npx`/`uvx` run downloads the server
 const CALL_TIMEOUT: u64 = 180;
@@ -42,11 +45,27 @@ struct Slot {
     last_used: Mutex<Option<Instant>>,
 }
 
+type Service = RunningService<RoleClient, Me>;
+
 pub struct Running {
-    service: RunningService<RoleClient, ClientConfig>,
+    service: Arc<Service>,
     sandbox: Option<Arc<Mutex<Sandbox>>>,
+    /// The settings it was started, and approved, with.
+    fingerprint: String,
     pub tools: Vec<Tool>,
 }
+
+/// The server wants the person to sign in (again).
+#[derive(Debug)]
+pub struct NeedsSignIn(pub String);
+
+impl std::fmt::Display for NeedsSignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{0} needs signing in: run `gw auth {0}`", self.0)
+    }
+}
+
+impl std::error::Error for NeedsSignIn {}
 
 /// Keeps the idle timer off while a call is in flight, however the call ends.
 struct InUse(Arc<Slot>);
@@ -81,24 +100,23 @@ impl Manager {
         &self,
         config: &Config,
         id: &str,
-    ) -> Result<(Peer<RoleClient>, Option<Arc<Mutex<Sandbox>>>, InUse)> {
+    ) -> Result<(Arc<Service>, Option<Arc<Mutex<Sandbox>>>, InUse)> {
         let server = config.server(id)?;
         let slot = self.slot(id);
         let mut state = slot.state.lock().await;
-        if state
-            .as_ref()
-            .is_some_and(|r| r.service.is_transport_closed())
+        // It crashed or quit by itself, or its settings were edited.
+        let now = trust::fingerprint(config, server);
+        let stale = |r: &Running| r.service.is_transport_closed() || r.fingerprint != now;
+        if state.as_ref().is_some_and(stale)
+            && let Some(old) = state.take()
         {
-            // It crashed or quit by itself.
-            if let Some(dead) = state.take() {
-                stop(dead).await;
-            }
+            stop(old).await;
         }
         if state.is_none() {
             *state = Some(start(&self.home, config, id, server, Stderr::Log).await?);
         }
         let running = state.as_ref().expect("just started");
-        let out = (running.service.peer().clone(), running.sandbox.clone());
+        let out = (running.service.clone(), running.sandbox.clone());
         slot.active.fetch_add(1, Ordering::SeqCst);
         drop(state);
         Ok((out.0, out.1, InUse(slot)))
@@ -117,9 +135,11 @@ impl Manager {
         args: JsonObject,
     ) -> Result<CallToolResult> {
         let secs = config.server(id)?.call_timeout_secs.unwrap_or(CALL_TIMEOUT);
-        let (peer, sandbox, _in_use) = self.acquire(config, id).await?;
+        let (service, sandbox, _in_use) = self.acquire(config, id).await?;
         let params = CallToolRequestParams::new(tool.to_owned()).with_arguments(args);
-        let result = tokio::time::timeout(Duration::from_secs(secs), peer.call_tool(params)).await;
+        let result =
+            tokio::time::timeout(Duration::from_secs(secs), service.call_tool(params)).await;
+        drop(service);
         if let Some(sandbox) = sandbox {
             let saved = tokio::task::spawn_blocking(move || sandbox.lock().unwrap().save()).await;
             if let Ok(Err(e)) = saved {
@@ -127,6 +147,7 @@ impl Manager {
             }
         }
         match result {
+            Ok(Err(e)) if e.is_authorization_required() => Err(NeedsSignIn(id.to_owned()).into()),
             Ok(result) => result.with_context(|| format!("{id}.{tool} failed")),
             Err(_) => {
                 bail!("{id}.{tool} did not answer within {secs}s; it may still have taken effect")
@@ -265,6 +286,9 @@ pub async fn start(
                 Some(_) => String::new(),
                 None => format!(" (see {})", home.logs().join(format!("{id}.log")).display()),
             };
+            if e.is::<NeedsSignIn>() {
+                return Err(e);
+            }
             return Err(e.context(format!("could not start {id}{hint}")));
         }
     };
@@ -272,8 +296,9 @@ pub async fn start(
         eprintln!("gw: {e:#}");
     }
     Ok(Running {
-        service,
+        service: Arc::new(service),
         sandbox,
+        fingerprint: trust::fingerprint(config, server),
         tools,
     })
 }
@@ -285,11 +310,8 @@ async fn connect(
     server: &Server,
     launch: &Launch,
     stderr: Stderr,
-) -> Result<(RunningService<RoleClient, ClientConfig>, Vec<Tool>)> {
-    let me = ClientConfig::new(
-        ClientCapabilities::default(),
-        Implementation::new("gw", env!("CARGO_PKG_VERSION")),
-    );
+) -> Result<(Service, Vec<Tool>)> {
+    let me = Me { id: id.to_owned() };
     let service = if let Some(url) = &server.url {
         let mut http = StreamableHttpClientTransportConfig::with_uri(url.as_str());
         if let Some(bearer) = &launch.bearer {
@@ -302,7 +324,28 @@ async fn connect(
             headers.insert(name, value);
         }
         http = http.custom_headers(headers);
-        serve_client(me, StreamableHttpClientTransport::from_config(http)).await?
+        // Newer servers have dropped the old opening handshake; ask which this is.
+        let mode = ClientLifecycleMode::Auto {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            legacy_version: None,
+        };
+        let connected = match &launch.login {
+            Some(stored) => {
+                let client = login::client(home, id, url, stored).await?;
+                let transport = StreamableHttpClientTransport::with_client(client, http);
+                me.serve_with_lifecycle(transport, mode).await
+            }
+            None => {
+                let transport = StreamableHttpClientTransport::from_config(http);
+                me.serve_with_lifecycle(transport, mode).await
+            }
+        };
+        connected.map_err(
+            |e: ClientInitializeError| match e.is_authorization_required() {
+                true => NeedsSignIn(id.to_owned()).into(),
+                false => anyhow::Error::from(e),
+            },
+        )?
     } else {
         let program = server.command.as_deref().context("no command")?;
         let cmd = command(config, program, &server.args, launch)?;
@@ -326,24 +369,139 @@ async fn connect(
         .peer_info()
         .is_none_or(|info| info.capabilities.tools.is_some());
     let tools = match has_tools {
-        true => service.list_all_tools().await.context("listing tools")?,
+        true => match service.list_all_tools().await {
+            Err(e) if e.is_authorization_required() => bail!(NeedsSignIn(id.to_owned())),
+            tools => tools.context("listing tools")?,
+        },
         false => Vec::new(),
     };
     Ok((service, tools))
 }
 
 impl Running {
-    pub fn peer(&self) -> &Peer<RoleClient> {
-        self.service.peer()
+    pub async fn call(&self, params: CallToolRequestParams) -> Result<CallToolResult> {
+        Ok(self.service.call_tool(params).await?)
     }
 }
 
-pub async fn stop(mut running: Running) {
-    if let Err(e) = running.service.close_with_timeout(STOP_TIMEOUT).await {
-        eprintln!("gw: stopping server: {e}");
+pub async fn stop(running: Running) {
+    let Running {
+        mut service,
+        sandbox,
+        ..
+    } = running;
+    // Ends calls in flight, which then let go of the service.
+    service.cancellation_token().cancel();
+    for _ in 0..50 {
+        match Arc::try_unwrap(service) {
+            Ok(mut last) => {
+                if let Err(e) = last.close_with_timeout(STOP_TIMEOUT).await {
+                    eprintln!("gw: stopping server: {e}");
+                }
+                break;
+            }
+            Err(shared) => service = shared,
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    drop(running.service);
-    finish(running.sandbox).await;
+    finish(sandbox).await;
+}
+
+/// gw, as servers see it. Their questions go to the person.
+pub struct Me {
+    id: String,
+}
+
+impl ClientHandler for Me {
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::new(
+            ClientCapabilities::builder().enable_elicitation().build(),
+            Implementation::new("gw", env!("CARGO_PKG_VERSION")),
+        )
+    }
+
+    async fn create_elicitation(
+        &self,
+        request: ElicitRequestParams,
+        _: RequestContext<RoleClient>,
+    ) -> Result<ElicitResult, ErrorData> {
+        let id = self.id.clone();
+        tokio::task::spawn_blocking(move || answer(&id, request))
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))
+    }
+}
+
+/// Put a server's question to the person. Handles yes/no and pick-one, which is what
+/// approval prompts (Google's, for one) use; anything bigger is declined. Blocking.
+fn answer(id: &str, request: ElicitRequestParams) -> ElicitResult {
+    let accept =
+        |content: Value| ElicitResult::new(ElicitationAction::Accept).with_content(content);
+    let yes = |message: &str| human::approve(message) == Answer::Approved;
+    match request {
+        ElicitRequestParams::FormElicitationParams {
+            message,
+            requested_schema,
+            ..
+        } => {
+            let message = format!("{id} asks:\n\n{message}");
+            let schema = serde_json::to_value(requested_schema).unwrap_or_default();
+            let fields = schema["properties"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            let mut fields = fields.iter();
+            match (fields.next(), fields.next()) {
+                (None, _) if yes(&message) => return accept(json!({})),
+                (Some((name, field)), None) if field["type"] == "boolean" => {
+                    return accept(json!({ name: yes(&message) }));
+                }
+                (Some((name, field)), None) => {
+                    let options = choices(field);
+                    let labels: Vec<String> = options.iter().map(|(_, l)| l.clone()).collect();
+                    if !options.is_empty()
+                        && let Some(i) = human::choose(&message, &labels)
+                    {
+                        return accept(json!({ name: options[i].0 }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        ElicitRequestParams::UrlElicitationParams { message, url, .. } => {
+            let ask = format!("{id} wants to open a web page:\n\n{message}\n\n{url}");
+            if url.starts_with("https://") && yes(&ask) && human::open_browser(&url) {
+                return ElicitResult::new(ElicitationAction::Accept);
+            }
+        }
+        _ => {}
+    }
+    ElicitResult::new(ElicitationAction::Cancel)
+}
+
+/// (value, label) pairs of a pick-one field, in any of the forms the standard allows.
+fn choices(field: &Value) -> Vec<(String, String)> {
+    let text = |v: &Value| v.as_str().map(str::to_owned);
+    if let Some(list) = field["oneOf"].as_array() {
+        return list
+            .iter()
+            .filter_map(|o| {
+                let value = text(&o["const"])?;
+                Some((value.clone(), text(&o["title"]).unwrap_or(value)))
+            })
+            .collect();
+    }
+    let labels = &field["enumNames"];
+    field["enum"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(i, v)| {
+            let value = text(v)?;
+            Some((value.clone(), text(&labels[i]).unwrap_or(value)))
+        })
+        .collect()
 }
 
 async fn finish(sandbox: Option<Arc<Mutex<Sandbox>>>) {

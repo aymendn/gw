@@ -29,6 +29,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::home::GwHome;
 use crate::keystore::KeyStore;
+use crate::passphrase::normalize;
 
 const MAGIC: &[u8] = b"GWVAULT1\n";
 const FORMAT_VERSION: u32 = 1;
@@ -45,6 +46,15 @@ pub struct VaultData {
     /// server instance id -> path relative to that server's HOME -> contents.
     #[serde(default)]
     pub files: BTreeMap<String, BTreeMap<String, Blob>>,
+    /// Browser sign-ins: server -> [`crate::login::Login`] as JSON.
+    #[serde(default)]
+    pub logins: BTreeMap<String, String>,
+    /// What the person approved each server to be. See [`crate::trust`].
+    #[serde(default)]
+    pub approved: BTreeMap<String, String>,
+    /// They confirmed having saved the recovery code (or chose a passphrase).
+    #[serde(default)]
+    pub recovery_saved: bool,
 }
 
 impl Default for VaultData {
@@ -53,13 +63,16 @@ impl Default for VaultData {
             version: FORMAT_VERSION,
             secrets: BTreeMap::new(),
             files: BTreeMap::new(),
+            logins: BTreeMap::new(),
+            approved: BTreeMap::new(),
+            recovery_saved: false,
         }
     }
 }
 
 impl Drop for VaultData {
     fn drop(&mut self) {
-        for v in self.secrets.values_mut() {
+        for v in self.secrets.values_mut().chain(self.logins.values_mut()) {
             v.zeroize();
         }
         for files in self.files.values_mut() {
@@ -193,6 +206,7 @@ impl Vault {
         let current = read_vault(&self.home)?;
         let (_, body) = parse(&current)?;
         self.data = decrypt_body(&self.identity, body)?;
+        self.data.recovery_saved = false;
         let identity = pq::Identity::generate();
         self.key_section = encrypt_key(&identity, new_passphrase)?;
         self.identity = identity;
@@ -246,7 +260,7 @@ fn read_vault(home: &GwHome) -> Result<Vec<u8>> {
     let path = home.vault();
     fs::read(&path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => {
-            anyhow!("no vault at {} (run `gw vault init`)", path.display())
+            anyhow!("no vault at {} (run `gw setup`)", path.display())
         }
         _ => anyhow!(e).context(format!("reading {}", path.display())),
     })
@@ -269,8 +283,9 @@ fn parse(bytes: &[u8]) -> Result<(&[u8], &[u8])> {
 }
 
 fn encrypt_key(identity: &pq::Identity, passphrase: &SecretString) -> Result<Vec<u8>> {
+    let passphrase = normalize(passphrase);
     #[allow(unused_mut)]
-    let mut recipient = scrypt::Recipient::new(passphrase.clone());
+    let mut recipient = scrypt::Recipient::new(passphrase);
     #[cfg(test)]
     recipient.set_work_factor(10); // keep unit tests fast
     let key = identity.to_string();
@@ -278,9 +293,10 @@ fn encrypt_key(identity: &pq::Identity, passphrase: &SecretString) -> Result<Vec
 }
 
 fn decrypt_key(key_section: &[u8], passphrase: &SecretString) -> Result<pq::Identity> {
-    let identity = scrypt::Identity::new(passphrase.clone());
+    let identity = scrypt::Identity::new(normalize(passphrase));
     let key = Zeroizing::new(
-        age::decrypt(&identity, key_section).map_err(|_| anyhow!("wrong passphrase"))?,
+        age::decrypt(&identity, key_section)
+            .map_err(|_| anyhow!("wrong recovery code or passphrase"))?,
     );
     let key = std::str::from_utf8(&key).context("vault key is corrupt")?;
     parse_identity(&SecretString::from(key.to_owned()))
@@ -390,8 +406,8 @@ mod tests {
         fn delete(&self, a: &str) -> Result<bool> {
             Ok(self.0.borrow_mut().remove(a).is_some())
         }
-        fn name(&self) -> &'static str {
-            "memory"
+        fn name(&self) -> String {
+            "memory".into()
         }
     }
 
@@ -439,7 +455,7 @@ mod tests {
         let err = Vault::open(&home, &NoKeyStore, || Ok(pass("wrong wrong wrong")))
             .err()
             .unwrap();
-        assert!(err.to_string().contains("wrong passphrase"), "{err}");
+        assert!(err.to_string().contains("wrong recovery code"), "{err}");
     }
 
     #[test]

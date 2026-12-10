@@ -6,25 +6,26 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use rmcp::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
-    Implementation, JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
-    ServerConfig, Tool, ToolAnnotations,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ElicitRequestParams,
+    ElicitationAction, ElicitationSchema, ErrorData, Implementation, JsonObject, ListToolsResult,
+    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use serde_json::{Value, json};
 
 use crate::audit;
-use crate::config::Config;
+use crate::config::{Config, ConfirmMode};
 use crate::downstream::Manager;
 use crate::home::GwHome;
+use crate::human::{self, Answer};
 use crate::index::Index;
-use crate::policy::{self, Answer, Decision};
+use crate::policy::{self, Decision};
 use crate::skills;
 
 const INSTRUCTIONS: &str = "gw is the user's private gateway to their personal services. \
 Use its tools ONLY when the user's latest message starts with `gw` or `gw:`, or asks for gw or \
 the gateway; otherwise never call or mention them. When asked: gw_skills, then gw_skill for the \
-service involved, then gw_search and gw_call.";
+service involved, then gw_search and gw_call. To add or fix a service, run `gw guide` in a shell.";
 
 #[derive(Clone)]
 pub struct Gateway {
@@ -101,7 +102,7 @@ impl ServerHandler for Gateway {
     ) -> Result<CallToolResponse, ErrorData> {
         let client = context.client_info().map_or("unknown".into(), |i| i.name);
         let args = request.arguments.unwrap_or_default();
-        let result = match self.dispatch(&request.name, &args, &client).await {
+        let result = match self.dispatch(&request.name, &args, &client, &context).await {
             Ok(result) => result,
             Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("{e:#}"))]),
         };
@@ -120,12 +121,44 @@ fn text(s: impl Into<String>) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(s)])
 }
 
+/// Ask the person at this machine or, where there is no screen, through their AI client.
+async fn ask(question: String, context: &RequestContext<RoleServer>) -> Answer {
+    let shown = question.clone();
+    let answer = tokio::task::spawn_blocking(move || human::approve(&shown)).await;
+    let answer = answer.unwrap_or(Answer::Unavailable);
+    let client_can_ask = context
+        .client_capabilities()
+        .is_some_and(|c| c.elicitation.is_some());
+    if answer != Answer::Unavailable || !client_can_ask {
+        return answer;
+    }
+    let Ok(schema) = ElicitationSchema::builder().build() else {
+        return answer;
+    };
+    let request = ElicitRequestParams::FormElicitationParams {
+        meta: None,
+        message: question,
+        requested_schema: schema,
+    };
+    match context
+        .peer
+        .create_elicitation(request)
+        .await
+        .map(|r| r.action)
+    {
+        Ok(ElicitationAction::Accept) => Answer::Approved,
+        Ok(_) => Answer::Declined,
+        Err(_) => Answer::Unavailable,
+    }
+}
+
 impl Gateway {
     async fn dispatch(
         &self,
         name: &str,
         args: &JsonObject,
         client: &str,
+        context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResult> {
         // Read every time, so edits apply without restarting anything.
         let config = Config::load(&self.home)?;
@@ -146,7 +179,8 @@ impl Gateway {
                     }
                     Some(_) => bail!("`args` must be an object"),
                 };
-                self.call(&config, need("tool")?, call_args, client).await
+                self.call(&config, need("tool")?, call_args, client, context)
+                    .await
             }
             other => bail!("unknown tool {other}"),
         }
@@ -271,6 +305,7 @@ impl Gateway {
         tool_id: &str,
         args: JsonObject,
         client: &str,
+        context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResult> {
         let began = Instant::now();
         let mut entry = audit::Entry {
@@ -282,7 +317,7 @@ impl Gateway {
             ms: 0,
         };
         let result = self
-            .checked_call(config, tool_id, args, &mut entry.result)
+            .checked_call(config, tool_id, args, &mut entry.result, context)
             .await;
         if entry.result.is_empty() {
             let failed = result.as_ref().map_or(true, |r| r.is_error == Some(true));
@@ -301,6 +336,7 @@ impl Gateway {
         tool_id: &str,
         args: JsonObject,
         outcome: &mut String,
+        context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResult> {
         let (id, tool) = self.find(config, tool_id).await?;
         match policy::decide(config.server(&id)?, &tool) {
@@ -310,8 +346,18 @@ impl Gateway {
                 bail!("{tool_id} is blocked by the user's config. Don't work around it.");
             }
             Decision::Confirm => {
-                let shown = serde_json::to_string_pretty(&args)?;
-                let why = match policy::confirm(config.confirm, tool_id, &shown).await {
+                let answer = match config.confirm {
+                    ConfirmMode::Off => Answer::Approved,
+                    ConfirmMode::Deny => {
+                        *outcome = "denied".into();
+                        bail!("This gateway is set to read-only, so nothing ran.");
+                    }
+                    ConfirmMode::Dialog => {
+                        let args = serde_json::to_string_pretty(&args)?;
+                        ask(policy::question(tool_id, &args), context).await
+                    }
+                };
+                let refusal = match answer {
                     Answer::Approved => None,
                     Answer::Declined => Some((
                         "declined",
@@ -321,12 +367,12 @@ impl Gateway {
                         "no-answer",
                         "The user didn't respond to the approval prompt, so nothing ran. Tell them.",
                     )),
-                    Answer::Refused => Some((
-                        "denied",
-                        "This gateway is set to read-only, so nothing ran.",
+                    Answer::Unavailable => Some((
+                        "no-answer",
+                        "This needs the user's approval, but there is no screen to ask on, so nothing ran.",
                     )),
                 };
-                if let Some((label, message)) = why {
+                if let Some((label, message)) = refusal {
                     *outcome = label.into();
                     bail!("{message}");
                 }

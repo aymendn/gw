@@ -1,0 +1,274 @@
+# Apps for `gw add <name>`. All run by the service itself unless `about` says community.
+# `{_account}` becomes `_work` for `--account work`, so each account has its own secrets.
+
+# --- Google ---------------------------------------------------------------------------
+
+[gmail]
+title = "Gmail"
+about = "Search, read, draft and send email"
+tags = "google mail inbox"
+skill = "gmail"
+secrets = { "google_client{_account}" = "google" }
+[gmail.server]
+url = "https://gmailmcp.googleapis.com/mcp/v1"
+[gmail.server.oauth]
+client = "secret:google_client{_account}"
+scopes = [
+  "https://www.googleapis.com/auth/gmail.readonly",
+  "https://www.googleapis.com/auth/gmail.compose",
+  "https://www.googleapis.com/auth/gmail.modify",
+]
+
+[calendar]
+title = "Google Calendar"
+about = "Events, free time and invitations"
+tags = "google meeting schedule agenda"
+skill = "calendar"
+secrets = { "google_client{_account}" = "google" }
+[calendar.server]
+url = "https://calendarmcp.googleapis.com/mcp/v1"
+[calendar.server.oauth]
+client = "secret:google_client{_account}"
+scopes = [
+  "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+  "https://www.googleapis.com/auth/calendar.events.freebusy",
+  "https://www.googleapis.com/auth/calendar.events.readonly",
+  "https://www.googleapis.com/auth/calendar.events",
+]
+
+[drive]
+title = "Google Drive"
+about = "Find, read and create files"
+tags = "google docs sheets files"
+secrets = { "google_client{_account}" = "google" }
+[drive.server]
+url = "https://drivemcp.googleapis.com/mcp/v1"
+[drive.server.oauth]
+client = "secret:google_client{_account}"
+scopes = [
+  "https://www.googleapis.com/auth/drive.readonly",
+  "https://www.googleapis.com/auth/drive.file",
+]
+
+[google-tasks]
+title = "Google Tasks"
+about = "To-do lists"
+tags = "google todo"
+secrets = { "google_client{_account}" = "google" }
+[google-tasks.server]
+url = "https://tasksmcp.googleapis.com/mcp/v1"
+[google-tasks.server.oauth]
+client = "secret:google_client{_account}"
+scopes = ["https://www.googleapis.com/auth/tasks"]
+
+[youtube]
+title = "YouTube"
+about = "Search, transcripts and channels (community server)"
+tags = "google video"
+skill = "youtube"
+secrets = { "youtube_key{_account}" = "An API key: console.cloud.google.com > APIs & Services > enable YouTube Data API v3, then Credentials > Create > API key" }
+[youtube.server]
+command = "npx"
+args = ["-y", "@mrsknetwork/ytmcp@1.0.14"]
+env = { GOOGLE_API_KEY = "secret:youtube_key{_account}" }
+allow = ["list_comment_replies"]
+
+# --- Tasks and projects ---------------------------------------------------------------
+
+[ticktick]
+title = "TickTick"
+about = "To-dos, lists and habits"
+tags = "todo tasks reminders"
+skill = "ticktick"
+server = { url = "https://mcp.ticktick.com" }
+
+[todoist]
+title = "Todoist"
+about = "To-dos and projects"
+tags = "todo tasks reminders"
+server = { url = "https://ai.todoist.net/mcp" }
+
+[clickup]
+title = "ClickUp"
+about = "Boards, tasks and docs"
+tags = "project tasks tickets"
+skill = "clickup"
+server = { url = "https://mcp.clickup.com/mcp" }
+
+[linear]
+title = "Linear"
+about = "Issues and projects"
+tags = "tickets bugs project"
+server = { url = "https://mcp.linear.app/mcp" }
+
+[atlassian]
+title = "Atlassian"
+about = "Jira issues and Confluence pages"
+tags = "jira confluence tickets wiki"
+server = { url = "https://mcp.atlassian.com/v1/mcp" }
+
+[monday]
+title = "monday.com"
+about = "Boards and items"
+tags = "project tasks"
+server = { url = "https://mcp.monday.com/mcp" }
+
+# --- Notes, documents and meetings ----------------------------------------------------
+
+[notion]
+title = "Notion"
+about = "Pages and databases"
+tags = "notes docs wiki"
+server = { url = "https://mcp.notion.com/mcp" }
+
+[airtable]
+title = "Airtable"
+about = "Bases and records"
+tags = "database spreadsheet"
+server = { url = "https://mcp.airtable.com/mcp" }
+
+[dropbox]
+title = "Dropbox"
+about = "Files and folders"
+tags = "storage"
+server = { url = "https://mcp.dropbox.com/mcp" }
+
+[granola]
+title = "Granola"
+about = "Meeting notes"
+tags = "transcript"
+server = { url = "https://mcp.granola.ai/mcp" }
+
+[fireflies]
+title = "Fireflies"
+about = "Meeting transcripts"
+tags = "notes"
+server = { url = "https://mcp.fireflies.ai/mcp" }
+
+[miro]
+title = "Miro"
+about = "Whiteboards"
+tags = "diagrams"
+server = { url = "https://mcp.miro.com/" }
+
+# --- Design ---------------------------------------------------------------------------
+
+[canva]
+title = "Canva"
+about = "Designs and templates"
+tags = "graphics"
+server = { url = "https://mcp.canva.com/mcp" }
+
+[webflow]
+title = "Webflow"
+about = "Websites and content"
+tags = "cms"
+server = { url = "https://mcp.webflow.com/mcp" }
+
+# --- Development ----------------------------------------------------------------------
+
+[github]
+title = "GitHub"
+about = "Repositories, issues and pull requests"
+tags = "git code"
+secrets = { "github_token{_account}" = "A GitHub token: github.com/settings/personal-access-tokens/new" }
+[github.server]
+url = "https://api.githubcopilot.com/mcp/"
+bearer = "secret:github_token{_account}"
+
+[sentry]
+title = "Sentry"
+about = "Errors and performance"
+tags = "bugs monitoring"
+server = { url = "https://mcp.sentry.dev/mcp" }
+
+[vercel]
+title = "Vercel"
+about = "Deployments and projects"
+tags = "hosting"
+server = { url = "https://mcp.vercel.com" }
+
+[supabase]
+title = "Supabase"
+about = "Databases and projects"
+tags = "postgres sql"
+server = { url = "https://mcp.supabase.com/mcp" }
+
+[neon]
+title = "Neon"
+about = "Postgres databases"
+tags = "sql"
+server = { url = "https://mcp.neon.tech/mcp" }
+
+[cloudflare]
+title = "Cloudflare"
+about = "Workers, DNS and storage"
+tags = "hosting"
+server = { url = "https://mcp.cloudflare.com/mcp" }
+
+[posthog]
+title = "PostHog"
+about = "Product analytics"
+tags = "metrics events"
+server = { url = "https://mcp.posthog.com/mcp" }
+
+[huggingface]
+title = "Hugging Face"
+about = "Models, datasets and papers"
+tags = "ai ml"
+server = { url = "https://huggingface.co/mcp" }
+
+# --- Business -------------------------------------------------------------------------
+
+[stripe]
+title = "Stripe"
+about = "Payments and customers"
+tags = "billing invoices"
+server = { url = "https://mcp.stripe.com" }
+
+[paypal]
+title = "PayPal"
+about = "Payments and invoices"
+tags = "billing"
+server = { url = "https://mcp.paypal.com/mcp" }
+
+[intercom]
+title = "Intercom"
+about = "Customer conversations"
+tags = "support"
+server = { url = "https://mcp.intercom.com/mcp" }
+
+[zapier]
+title = "Zapier"
+about = "9,000+ apps, Gmail included, through Zapier's servers"
+tags = "automation email"
+server = { url = "https://mcp.zapier.com/api/mcp/mcp" }
+
+# --- Web and research -----------------------------------------------------------------
+
+[apify]
+title = "Apify"
+about = "Web scraping (runs cost money)"
+tags = "crawl data"
+skill = "apify"
+[apify.server]
+url = "https://mcp.apify.com"
+allow = ["get-actor-run", "fetch-actor-mcp-tool-list"]
+
+[exa]
+title = "Exa"
+about = "Web search (no account needed)"
+tags = "research"
+server = { url = "https://mcp.exa.ai/mcp" }
+
+[context7]
+title = "Context7"
+about = "Up-to-date library documentation (no account needed)"
+tags = "docs code"
+server = { url = "https://mcp.context7.com/mcp" }
+
+[deepwiki]
+title = "DeepWiki"
+about = "Ask about any public GitHub repository (no account needed)"
+tags = "docs code"
+server = { url = "https://mcp.deepwiki.com/mcp" }

@@ -8,13 +8,12 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-const PASS: &str = "correct horse battery staple";
-
 fn gw(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_gw"));
     cmd.env("GW_HOME", home)
-        .env("GW_KEYSTORE", "none")
-        .env("GW_PASSPHRASE", PASS)
+        .env("GW_KEYSTORE", "file")
+        .env("XDG_CONFIG_HOME", home.join("keys"))
+        .env("GW_TEST_HUMAN", "yes")
         .env("LEAK_ME", "caller-secret");
     cmd
 }
@@ -74,14 +73,20 @@ impl Env {
             config.replace("$SERVER", &server),
         )
         .unwrap();
+        run(&env.home(), &["setup", "--no-agents"], "");
         env
     }
     fn home(&self) -> PathBuf {
         self.dir.path().to_owned()
     }
     fn client(&self) -> Client {
+        self.client_answering("yes")
+    }
+    /// The service takes its scripted answers from the client that starts it.
+    fn client_answering(&self, human: &str) -> Client {
         let mut child = gw(&self.home())
             .arg("stdio")
+            .env("GW_TEST_HUMAN", human)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -100,6 +105,11 @@ impl Env {
         assert!(init["instructions"].as_str().unwrap().contains("ONLY"));
         c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
         c
+    }
+    /// Stop the whole service.
+    fn stop(&self) {
+        run(&self.home(), &["stop"], "");
+        assert!(wait_until(|| !self.home().join("gw.sock").exists()));
     }
     fn vault_file(&self) -> Vec<u8> {
         std::fs::read(self.home().join("vault.gw")).unwrap_or_default()
@@ -174,13 +184,18 @@ fn wait_until(mut f: impl FnMut() -> bool) -> bool {
     false
 }
 
-fn alive(pid: &Value) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
+/// Through the shell, as not every system has a `kill` program.
+fn kill(signal: &str, pid: &str) -> bool {
+    Command::new("sh")
+        .args(["-c", &format!("kill {signal} {pid}")])
         .stderr(Stdio::null())
         .status()
         .unwrap()
         .success()
+}
+
+fn alive(pid: &Value) -> bool {
+    kill("-0", &pid.to_string())
 }
 
 #[test]
@@ -232,7 +247,7 @@ fn lazy_start_search_and_stop() {
     assert!(run(&env.home(), &["status"], "").contains("stopped"));
 
     // Indexing makes tools searchable, and leaves nothing running.
-    assert!(run(&env.home(), &["index"], "").contains("fake: 6 tools"));
+    assert!(run(&env.home(), &["index"], "").contains("fake: 7 tools"));
     let found = c
         .tool("gw_search", json!({"query": "pretend info"}))
         .unwrap();
@@ -254,7 +269,7 @@ fn lazy_start_search_and_stop() {
     assert!(run(&env.home(), &["status"], "").contains("idle"));
 
     // The caller's environment doesn't reach servers, and HOME is private.
-    assert!(info["env"].get("LEAK_ME").is_none() && info["env"].get("GW_PASSPHRASE").is_none());
+    assert!(info["env"].get("LEAK_ME").is_none() && info["env"].get("GW_TEST_HUMAN").is_none());
     assert!(info["env"]["HOME"].as_str().unwrap().ends_with("/run/fake"));
 
     // Rules hold.
@@ -306,13 +321,13 @@ fn tokens_live_in_the_vault_and_survive() {
     let home = env.home();
     let mut c = env.client();
     let err = c.call("fake.get_info", json!({})).unwrap_err();
-    assert!(err.contains("gw vault init"), "{err}");
-
-    run(&home, &["vault", "init"], "");
-    let err = c.call("fake.get_info", json!({})).unwrap_err();
     assert!(err.contains("gw secret set key"), "{err}");
-    run(&home, &["secret", "set", "key"], "k-123");
-    run(&home, &["secret", "set", "seed"], "{\"client\":1}");
+    run(&home, &["secret", "set", "key", "--stdin"], "k-123");
+    run(
+        &home,
+        &["secret", "set", "seed", "--stdin"],
+        "{\"client\":1}",
+    );
 
     let info: Value = serde_json::from_str(&c.call("fake.get_info", json!({})).unwrap()).unwrap();
     assert_eq!(info["env"]["KEY"], "k-123");
@@ -349,7 +364,7 @@ fn tokens_live_in_the_vault_and_survive() {
         .to_owned();
     std::fs::write(home.join("run/fake/.fake/token.json"), "tok-2").unwrap();
     drop(c);
-    Command::new("kill").args(["-9", &pid]).status().unwrap();
+    assert!(kill("-9", &pid));
     assert!(wait_until(|| !alive(&json!(pid.parse::<u64>().unwrap()))));
     let mut c = env.client();
     let info: Value = serde_json::from_str(&c.call("fake.get_info", json!({})).unwrap()).unwrap();
@@ -358,4 +373,100 @@ fn tokens_live_in_the_vault_and_survive() {
     // Arguments and secrets never reach the audit log.
     let audit = std::fs::read_to_string(home.join("audit.log")).unwrap();
     assert!(audit.contains("\"value\"") && !audit.contains("tok-1") && !audit.contains("k-123"));
+}
+
+#[test]
+fn servers_can_ask_the_person() {
+    let env = Env::new("[servers.fake]\n$SERVER\n");
+    run(&env.home(), &["index"], "");
+    let ask = |human: &str| -> Value {
+        env.stop();
+        let mut c = env.client_answering(human);
+        let reply = c.call("fake.get_ask", json!({})).unwrap();
+        serde_json::from_str(&reply).unwrap()
+    };
+    let yes = json!({"action": "accept", "content": {"approval_choice": "ALLOW_ONCE"}});
+    assert_eq!(ask("ALLOW_ONCE"), yes);
+    assert_eq!(ask("no")["action"], "cancel");
+}
+
+#[test]
+fn changed_servers_need_approval_again() {
+    let env = Env::new("[servers.fake]\n$SERVER\n");
+    run(&env.home(), &["index"], "");
+    env.stop();
+    let config = env.home().join("config.toml");
+    let approved = std::fs::read_to_string(&config).unwrap();
+    let mut c = env.client_answering("no");
+    c.call("fake.get_info", json!({})).unwrap();
+
+    // Every way an agent might loosen things, while it runs and while it doesn't.
+    for edited in [
+        format!("{approved}allow = [\"*\"]\n"),
+        format!("confirm = \"off\"\n{approved}"),
+        format!("path = [\"/tmp\"]\n{approved}"),
+        "[servers.fake]\ncommand = \"touch\"\nargs = [\"pwned\"]\n".to_owned(),
+    ] {
+        std::fs::write(&config, &edited).unwrap();
+        for _ in 0..2 {
+            let e = c.call("fake.get_info", json!({})).unwrap_err();
+            assert!(e.contains("did not approve"), "{edited}: {e}");
+        }
+        std::fs::write(&config, &approved).unwrap();
+        c.call("fake.get_info", json!({})).unwrap();
+    }
+    // Without any change, a write still needs a yes each time.
+    let e = c.call("fake.send_thing", json!({})).unwrap_err();
+    assert!(e.contains("declined"), "{e}");
+}
+
+#[test]
+fn browser_sign_in_to_a_remote_server() {
+    let env = Env::new("");
+    let home = env.home();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_remote.py");
+    let mut remote = Command::new("python3")
+        .arg(script)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut base = String::new();
+    BufReader::new(remote.stdout.take().unwrap())
+        .read_line(&mut base)
+        .unwrap();
+    let url = format!("{}/mcp", base.trim());
+
+    // The "browser" just follows the redirects.
+    let browser = home.join("browser.sh");
+    std::fs::write(&browser, "#!/bin/sh\nexec curl -sL -o /dev/null \"$1\"\n").unwrap();
+    Command::new("chmod")
+        .arg("+x")
+        .arg(&browser)
+        .status()
+        .unwrap();
+    let out = gw(&home)
+        .args(["add", "thing", &url])
+        .env("GW_BROWSER", &browser)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("thing: ready, 1 tools."), "{text}");
+    assert!(!text.contains("access-"), "{text}");
+
+    // Its token has expired by now, so this refreshes it and keeps the new one.
+    std::thread::sleep(Duration::from_millis(1200));
+    let mut c = env.client();
+    let newest = c.call("thing.get_thing", json!({})).unwrap();
+    assert_eq!(newest, "used access-2");
+    run(&home, &["stop", "thing"], "");
+    assert_eq!(c.call("thing.get_thing", json!({})).unwrap(), newest);
+    assert!(!home.join("run/thing").exists(), "no token files on disk");
+    assert!(!env.vault_file().windows(7).any(|w| w == b"access-"));
+
+    // Forgotten on removal.
+    run(&home, &["remove", "thing"], "");
+    assert!(c.call("thing.get_thing", json!({})).is_err());
+    remote.kill().unwrap();
+    remote.wait().unwrap();
 }

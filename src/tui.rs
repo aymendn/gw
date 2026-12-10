@@ -1,4 +1,4 @@
-//! `gw tui`: servers, secrets, skills and the audit log.
+//! `gw tui`: your apps, adding more, secrets, skills and the call log.
 //!
 //! Anything that needs a prompt, a browser or an editor leaves the TUI, runs the same
 //! `gw` command you would type, and comes back.
@@ -19,12 +19,13 @@ use crate::config::valid_id;
 use crate::home::GwHome;
 use crate::manage::{self, ServerRow};
 use crate::vault::Vault;
-use crate::{keystore, passphrase, skills};
+use crate::{catalog, keystore, passphrase, skills};
 
-const TABS: [&str; 4] = ["Servers", "Secrets", "Skills", "Audit"];
+const TABS: [&str; 5] = ["Apps", "Add", "Secrets", "Skills", "Log"];
 const SERVERS: usize = 0;
-const SECRETS: usize = 1;
-const SKILLS: usize = 2;
+const ADD: usize = 1;
+const SECRETS: usize = 2;
+const SKILLS: usize = 3;
 
 struct App {
     home: GwHome,
@@ -36,6 +37,9 @@ struct App {
     secrets: Result<Vec<String>, String>,
     skills: Vec<String>,
     audit: Vec<audit::Entry>,
+    /// What's typed in the Add tab, and the apps it finds.
+    query: String,
+    found: Vec<(String, catalog::App)>,
     message: String,
     /// Asking for the name of a new secret or skill.
     naming: Option<String>,
@@ -76,6 +80,8 @@ impl App {
             secrets: Ok(Vec::new()),
             skills: Vec::new(),
             audit: Vec::new(),
+            query: String::new(),
+            found: catalog::search(""),
             message: String::new(),
             naming: None,
             deleting: None,
@@ -104,7 +110,7 @@ impl App {
 
     fn secret_names(&self) -> Result<Vec<String>> {
         if !Vault::exists(&self.home) {
-            anyhow::bail!("No vault yet. Press v to create one.");
+            anyhow::bail!("gw isn't set up yet. Press v to set it up.");
         }
         let keys = keystore::default_store()?;
         let vault = Vault::open(&self.home, keys.as_ref(), passphrase::without_prompt)?;
@@ -114,6 +120,7 @@ impl App {
     fn len(&self) -> usize {
         match self.tab {
             SERVERS => self.servers.len(),
+            ADD => self.found.len(),
             SECRETS => self.secrets.as_ref().map_or(0, Vec::len),
             SKILLS => self.skills.len(),
             _ => self.audit.len(),
@@ -192,6 +199,11 @@ impl App {
             return self.naming_key(key.code);
         }
         self.message.clear();
+        if self.tab == ADD
+            && let Some(action) = self.add_key(key.code)
+        {
+            return action;
+        }
         let gw = |args: &[&str]| Action::Gw(args.iter().map(|s| s.to_string()).collect());
         match (self.tab, key.code) {
             (_, KeyCode::Char('q') | KeyCode::Esc) => return Action::Quit,
@@ -199,7 +211,7 @@ impl App {
             (_, KeyCode::BackTab | KeyCode::Left) => {
                 self.go((self.tab + TABS.len() - 1) % TABS.len())
             }
-            (_, KeyCode::Char(c @ '1'..='4')) => self.go(c as usize - '1' as usize),
+            (_, KeyCode::Char(c @ '1'..='5')) => self.go(c as usize - '1' as usize),
             (_, KeyCode::Down | KeyCode::Char('j')) => {
                 let next = self.list.selected().map_or(0, |i| i + 1);
                 self.list
@@ -226,7 +238,7 @@ impl App {
             }
 
             (SECRETS, KeyCode::Char('v')) if !Vault::exists(&self.home) => {
-                return gw(&["vault", "init"]);
+                return gw(&["setup", "--no-agents"]);
             }
             (SECRETS, KeyCode::Char('v')) => return gw(&["vault", "unlock"]),
             (SECRETS | SKILLS, KeyCode::Char('n')) => self.naming = Some(String::new()),
@@ -251,6 +263,30 @@ impl App {
             _ => {}
         }
         Action::None
+    }
+
+    /// Typing in the Add tab searches. `None`: not a key for searching.
+    fn add_key(&mut self, code: KeyCode) -> Option<Action> {
+        match code {
+            KeyCode::Char(c) => self.query.push(c),
+            KeyCode::Backspace => {
+                self.query.pop();
+            }
+            KeyCode::Esc if !self.query.is_empty() => self.query.clear(),
+            KeyCode::Enter => {
+                let url = self.query.trim();
+                let target = match self.selected(&self.found) {
+                    _ if url.starts_with("https://") => url.to_owned(),
+                    Some((name, _)) => name.clone(),
+                    None => return Some(Action::None),
+                };
+                return Some(Action::Gw(vec!["add".into(), target]));
+            }
+            _ => return None,
+        }
+        self.found = catalog::search(&self.query);
+        self.list.select(Some(0));
+        Some(Action::None)
     }
 
     fn naming_key(&mut self, code: KeyCode) -> Action {
@@ -288,6 +324,11 @@ impl App {
     fn rows(&self) -> Vec<Line<'static>> {
         match self.tab {
             SERVERS => self.servers.iter().map(server_line).collect(),
+            ADD => self
+                .found
+                .iter()
+                .map(|(name, app)| Line::from(format!("{name:<14} {}: {}", app.title, app.about)))
+                .collect(),
             SECRETS => match &self.secrets {
                 Ok(names) => names
                     .iter()
@@ -302,7 +343,13 @@ impl App {
 
     fn empty_text(&self) -> String {
         match (self.tab, &self.secrets) {
-            (SERVERS, _) => "No servers. Press c to edit the config (run `gw init` first).".into(),
+            (SERVERS, _) => "No apps yet. Press tab to add one.".into(),
+            (ADD, _) if self.query.starts_with("https://") => {
+                "Press enter to add this address.".into()
+            }
+            (ADD, _) => {
+                "Nothing built in by that name. Paste any MCP server's https:// address.".into()
+            }
             (SECRETS, Err(e)) => e.clone(),
             (SECRETS, _) => "No secrets. Press n to add one.".into(),
             (SKILLS, _) => "No skills. Press n to write one.".into(),
@@ -323,7 +370,11 @@ impl App {
             .highlight_style(Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD));
         frame.render_widget(tabs, top);
 
-        let block = Block::bordered().title(format!(" gw service: {} ", self.service));
+        let title = match self.tab {
+            ADD => format!(" Search: {}\u{258f} ", self.query),
+            _ => format!(" gw service: {} ", self.service),
+        };
+        let block = Block::bordered().title(title);
         let rows = self.rows();
         if rows.is_empty() {
             frame.render_widget(Paragraph::new(self.empty_text()).block(block), body);
@@ -336,7 +387,8 @@ impl App {
 
         let keys = match self.tab {
             SERVERS => "a sign in · i index · s stop · c edit config",
-            SECRETS => "n new · enter change · d delete · v unlock/create vault",
+            ADD => "type to search · enter add",
+            SECRETS => "n new · enter change · d delete · v unlock",
             SKILLS => "n new · enter edit",
             _ => "newest first",
         };
@@ -431,8 +483,26 @@ mod tests {
         assert!(matches!(press(&mut app, KeyCode::Char('a')), Action::None));
         assert!(screen(&mut app).contains("zoff is disabled"));
 
+        // Adding: search by name, or paste an address.
         press(&mut app, KeyCode::Tab);
-        assert!(screen(&mut app).contains("No vault yet"));
+        assert!(screen(&mut app).contains("airtable"));
+        for c in "ticktick".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert!(screen(&mut app).contains("Search: ticktick"));
+        assert!(
+            matches!(press(&mut app, KeyCode::Enter), Action::Gw(a) if a == ["add", "ticktick"])
+        );
+        press(&mut app, KeyCode::Esc);
+        for c in "https://x.com/mcp".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert!(
+            matches!(press(&mut app, KeyCode::Enter), Action::Gw(a) if a == ["add", "https://x.com/mcp"])
+        );
+
+        press(&mut app, KeyCode::Tab);
+        assert!(screen(&mut app).contains("set up yet"));
         press(&mut app, KeyCode::Char('n'));
         for c in "a b".chars() {
             press(&mut app, KeyCode::Char(c));
@@ -440,11 +510,11 @@ mod tests {
         assert!(matches!(press(&mut app, KeyCode::Enter), Action::None));
         assert!(screen(&mut app).contains("Names use"));
 
-        press(&mut app, KeyCode::Char('3'));
+        press(&mut app, KeyCode::Char('4'));
         assert!(
             matches!(press(&mut app, KeyCode::Enter), Action::Edit(p) if p.ends_with("skills/gmail.md"))
         );
-        press(&mut app, KeyCode::Char('4'));
+        press(&mut app, KeyCode::Char('5'));
         assert!(screen(&mut app).contains("No calls yet"));
         assert!(matches!(press(&mut app, KeyCode::Char('q')), Action::Quit));
     }

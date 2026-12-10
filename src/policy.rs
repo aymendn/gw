@@ -3,12 +3,9 @@
 //! Enforced here rather than in the client, because through the gateway a client only
 //! ever sees `gw_call`. Anything not clearly read-only needs confirmation.
 
-use std::process::Stdio;
-use std::time::Duration;
-
 use rmcp::model::Tool;
 
-use crate::config::{ConfirmMode, Server};
+use crate::config::Server;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
@@ -141,56 +138,16 @@ fn glob(pattern: &str, text: &str) -> bool {
     rest.ends_with(last)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Answer {
-    Approved,
-    Declined,
-    TimedOut,
-    /// The config forbids it without asking.
-    Refused,
-}
-
-const DIALOG_SECS: u64 = 120;
-
-/// Ask the person sitting at the machine. The model has no way to answer this itself.
-pub async fn confirm(mode: ConfirmMode, tool_id: &str, args: &str) -> Answer {
-    match mode {
-        ConfirmMode::Off => return Answer::Approved,
-        ConfirmMode::Deny => return Answer::Refused,
-        ConfirmMode::Dialog => {}
-    }
-    // One dialog at a time.
-    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _one = ONE.lock().await;
-
-    // Text is passed as an argument, never spliced into the script.
-    const SCRIPT: &str = r#"on run argv
-  display dialog (item 1 of argv) with title "gw" buttons {"Deny", "Allow"} default button "Deny" cancel button "Deny" with icon caution giving up after 120
-end run"#;
-    let shown = 1500;
-    let mut body: String = args.chars().take(shown).collect();
-    let hidden = args.chars().count().saturating_sub(shown);
+/// What the person sees before a tool runs.
+pub fn question(tool_id: &str, args: &str) -> String {
+    const SHOWN: usize = 1500;
+    let mut out = format!("Allow {tool_id}?\n\n");
+    out.extend(args.chars().take(SHOWN));
+    let hidden = args.chars().count().saturating_sub(SHOWN);
     if hidden > 0 {
-        body.push_str(&format!("\n\n[{hidden} more characters not shown]"));
+        out.push_str(&format!("\n\n[{hidden} more characters not shown]"));
     }
-    let output = tokio::process::Command::new("/usr/bin/osascript")
-        .args(["-e", SCRIPT, &format!("Allow {tool_id}?\n\n{body}")])
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    match tokio::time::timeout(Duration::from_secs(DIALOG_SECS + 10), output).await {
-        Ok(Ok(out)) => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if text.contains("gave up:true") {
-                Answer::TimedOut
-            } else if out.status.success() && text.contains("button returned:Allow") {
-                Answer::Approved
-            } else {
-                Answer::Declined
-            }
-        }
-        _ => Answer::TimedOut,
-    }
+    out
 }
 
 #[cfg(test)]
