@@ -7,14 +7,28 @@ use anyhow::{Context, Result};
 use rmcp::model::Tool;
 use serde::{Deserialize, Serialize};
 
-use crate::config::Config;
+use crate::catalog;
+use crate::config::{Config, Server};
 use crate::home::GwHome;
 use crate::policy::words;
-use crate::{skills, vault};
+use crate::vault;
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Index {
     pub servers: BTreeMap<String, Vec<Tool>>,
+    /// Skills that servers offer themselves.
+    #[serde(default)]
+    pub skills: BTreeMap<String, Vec<Offered>>,
+    /// Why each server last failed to start or answer; cleared once it works again.
+    #[serde(default)]
+    pub problems: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Offered {
+    pub name: String,
+    pub description: String,
+    pub uri: String,
 }
 
 impl Index {
@@ -26,8 +40,30 @@ impl Index {
             .unwrap_or_default()
     }
 
-    pub fn store(home: &GwHome, server: &str, tools: Vec<Tool>) -> Result<()> {
+    pub fn store(
+        home: &GwHome,
+        server: &str,
+        tools: Vec<Tool>,
+        skills: Vec<Offered>,
+    ) -> Result<()> {
+        Self::update(home, |index| {
+            index.servers.insert(server.to_owned(), tools);
+            index.skills.insert(server.to_owned(), skills);
+            index.problems.remove(server);
+        })
+    }
+
+    /// Remember why a server isn't working, so agents and `gw status` can tell without
+    /// starting it. Best effort: it's only a hint.
+    pub fn set_problem(home: &GwHome, server: &str, problem: &str) {
+        let _ = Self::update(home, |index| {
+            index.problems.insert(server.to_owned(), problem.to_owned());
+        });
+    }
+
+    fn update(home: &GwHome, change: impl FnOnce(&mut Self)) -> Result<()> {
         // Several gw processes may be indexing at once.
+        home.ensure()?;
         let lock = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -35,9 +71,28 @@ impl Index {
             .open(home.cache().join("tools.lock"))?;
         lock.lock()?;
         let mut index = Self::load(home);
-        index.servers.insert(server.to_owned(), tools);
+        change(&mut index);
         vault::atomic_write(&home.tools_cache(), &serde_json::to_vec(&index)?)
             .context("saving tool list")
+    }
+
+    /// What stops a server from working, as far as gw knows without starting it.
+    /// `secrets` are the names stored in the vault, if it could be read.
+    pub fn problem(
+        &self,
+        id: &str,
+        server: &Server,
+        secrets: Option<&BTreeMap<String, String>>,
+    ) -> Option<String> {
+        if let Some(secrets) = secrets
+            && let Some(missing) = server
+                .secret_names()
+                .into_iter()
+                .find(|n| !secrets.contains_key(*n))
+        {
+            return Some(format!("missing {missing}: run `gw auth {id}`"));
+        }
+        self.problems.get(id).cloned()
     }
 
     pub fn tool(&self, server: &str, tool: &str) -> Option<&Tool> {
@@ -47,7 +102,6 @@ impl Index {
     /// Best matches for `query` among enabled servers, as (server, tool).
     pub fn search<'a>(
         &'a self,
-        home: &GwHome,
         config: &Config,
         query: &str,
         only: Option<&str>,
@@ -56,27 +110,22 @@ impl Index {
         let query = terms(query);
         let mut hits = Vec::new();
         for (id, tools) in &self.servers {
-            let Some(server) = config.servers.get(id).filter(|s| s.is_enabled()) else {
-                continue;
-            };
-            let skill_name = server.skill.as_deref().unwrap_or(id);
-            if only.is_some_and(|o| o != id && o != skill_name) {
+            if !config.servers.get(id).is_some_and(Server::is_enabled) {
                 continue;
             }
-            let skill = skills::load(home, skill_name).unwrap_or_default();
-            let service: Vec<String> = [terms(id), terms(&skill.tags)].concat();
+            let app = catalog::of(id);
+            if only.is_some_and(|o| o != id && Some(o) != app.map(|a| a.name)) {
+                continue;
+            }
+            let tags = app.map_or(String::new(), |a| format!("{} {}", a.app.title, a.app.tags));
+            let service: Vec<String> = [terms(id), terms(&tags)].concat();
             for tool in tools {
                 let name = terms(&tool.name);
-                let alias = skill
-                    .aliases
-                    .get(tool.name.as_ref())
-                    .map(|a| terms(a))
-                    .unwrap_or_default();
                 let description = terms(tool.description.as_deref().unwrap_or(""));
                 let mut score = 0;
                 let mut about_tool = false;
                 for q in &query {
-                    let tool_score = [(&name, 5), (&alias, 5), (&description, 2)]
+                    let tool_score = [(&name, 5), (&description, 2)]
                         .iter()
                         .filter(|(set, _)| set.contains(q))
                         .map(|(_, points)| *points)
@@ -127,15 +176,7 @@ mod tests {
     use rmcp::model::JsonObject;
 
     #[test]
-    fn finds_by_name_alias_and_server() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = GwHome::at(dir.path());
-        fs::create_dir_all(home.skills()).unwrap();
-        fs::write(
-            home.skills().join("calendar.md"),
-            "---\naliases:\n  create_event: book meeting\n---\nx",
-        )
-        .unwrap();
+    fn finds_by_name_and_app() {
         let config = Config::parse(
             "[servers.calendar]\ncommand=\"a\"\n[servers.gmail-work]\ncommand=\"a\"\n[servers.gmail-home]\ncommand=\"a\"\n[servers.off]\ncommand=\"a\"\nenabled=false",
         )
@@ -146,6 +187,8 @@ mod tests {
             tool("send_email", "Send mail"),
         ];
         let index = Index {
+            skills: BTreeMap::new(),
+            problems: BTreeMap::new(),
             servers: BTreeMap::from([
                 (
                     "calendar".into(),
@@ -161,12 +204,12 @@ mod tests {
         };
         let top = |q: &str, only| {
             index
-                .search(&home, &config, q, only, 10)
+                .search(&config, q, only, 10)
                 .into_iter()
                 .map(|(s, t)| format!("{s}.{}", t.name))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(top("book a meeting", None)[0], "calendar.create_event");
+        assert_eq!(top("new meeting", None)[0], "calendar.create_event");
         assert_eq!(
             top("search work email", None)[0],
             "gmail-work.search_emails"

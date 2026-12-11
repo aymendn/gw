@@ -1,6 +1,7 @@
 //! The MCP server clients see: five small tools, whatever is behind them.
 
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
@@ -13,14 +14,14 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, RoleServer};
 use serde_json::{Value, json};
 
-use crate::audit;
 use crate::config::{Config, ConfirmMode};
 use crate::downstream::Manager;
 use crate::home::GwHome;
 use crate::human::{self, Answer};
 use crate::index::Index;
 use crate::policy::{self, Decision};
-use crate::skills;
+use crate::vault::Vault;
+use crate::{audit, catalog, skills};
 
 const INSTRUCTIONS: &str = "gw is the user's private gateway to their personal services. \
 Use its tools ONLY when the user's latest message starts with `gw` or `gw:`, or asks for gw or \
@@ -29,8 +30,10 @@ service involved, then gw_search and gw_call. To add or fix a service, run `gw g
 
 #[derive(Clone)]
 pub struct Gateway {
-    pub home: GwHome,
+    home: GwHome,
     pub manager: Arc<Manager>,
+    /// Apps whose notes this client has been given.
+    introduced: Arc<Mutex<HashSet<String>>>,
 }
 
 fn tools() -> Vec<Tool> {
@@ -46,13 +49,13 @@ fn tools() -> Vec<Tool> {
     vec![
         tool(
             "gw_skills",
-            "Only when the user asks for gw. List connected services and skill names.",
+            "Only when the user asks for gw. List connected apps and general skills.",
             json!({"type": "object", "properties": {}}),
             true,
         ),
         tool(
             "gw_skill",
-            "Read a skill: how the user wants a service used. Read it before using that service.",
+            "Open an app (`notion`) before using it: the user's notes and its skills. Or read a skill (`notion/meeting-prep`).",
             json!({"type": "object", "properties": {"name": text}, "required": ["name"]}),
             true,
         ),
@@ -165,7 +168,7 @@ impl Gateway {
         let need = |key: &str| string(args, key).with_context(|| format!("`{key}` is required"));
         match name {
             "gw_skills" => Ok(text(self.overview(&config))),
-            "gw_skill" => Ok(text(self.skill(&config, need("name")?)?)),
+            "gw_skill" => Ok(text(self.skill(&config, need("name")?).await?)),
             "gw_search" => self.search(&config, string(args, "query"), string(args, "service")),
             "gw_describe" => self.describe(&config, need("tool")?).await,
             "gw_call" => {
@@ -186,39 +189,127 @@ impl Gateway {
         }
     }
 
+    pub fn new(home: &GwHome, manager: Arc<Manager>) -> Self {
+        Self {
+            home: home.clone(),
+            manager,
+            introduced: Arc::default(),
+        }
+    }
+
+    /// The same gateway for another client.
+    pub fn for_client(&self) -> Self {
+        Self::new(&self.home, self.manager.clone())
+    }
+
+    /// Apps that won't work right now, and why. Starts nothing.
+    fn problems(&self, config: &Config, index: &Index) -> BTreeMap<String, String> {
+        let vault = Vault::open(&self.home).ok();
+        let secrets = vault.as_ref().map(|v| &v.data.secrets);
+        config
+            .enabled()
+            .filter_map(|(id, server)| Some((id.clone(), index.problem(id, server, secrets)?)))
+            .collect()
+    }
+
     fn overview(&self, config: &Config) -> String {
-        let names = skills::names(&self.home);
-        let mut out = String::from("Services (skill):\n");
-        for (id, server) in config.enabled() {
-            let skill = server.skill.as_deref().unwrap_or(id);
-            let skill = if names.iter().any(|n| n == skill) {
-                skill
-            } else {
-                "none"
+        let index = Index::load(&self.home);
+        let (_, general) = skills::overview(&self.home, config, &index);
+        let problems = self.problems(config, &index);
+        let mut out = String::from("Apps (open one with gw_skill before using it):\n");
+        for (id, _) in config.enabled() {
+            let about = catalog::of(id).map_or(String::new(), |a| format!(": {}", a.app.about));
+            let status = match problems.get(id) {
+                Some(problem) => format!(" [NOT READY: {problem}]"),
+                None if !index.servers.contains_key(id) => {
+                    format!(" [not checked yet; `gw index {id}` makes its tools searchable]")
+                }
+                None => " [ready]".into(),
             };
-            out.push_str(&format!("- {id} ({skill})\n"));
+            out.push_str(&format!("- {id}{about}{status}\n"));
         }
         if config.enabled().next().is_none() {
             out.push_str("(none set up yet)\n");
         }
-        out.push_str("Skills: ");
-        out.push_str(&if names.is_empty() {
-            "(none)".into()
-        } else {
-            names.join(", ")
-        });
+        if !problems.is_empty() {
+            out.push_str(
+                "Tell the user which apps aren't ready and the command that fixes each; don't call them until it's run.\n",
+            );
+        }
+        let mut general = general.iter().filter(|s| s.app().is_none()).peekable();
+        if general.peek().is_some() {
+            out.push_str("General skills (read one with gw_skill when it fits):\n");
+        }
+        for skill in general {
+            out.push_str(&format!("- {}: {}\n", skill.name, skill.description()));
+        }
         out
     }
 
-    /// By skill name, or by the name of a service that uses it.
-    fn skill(&self, config: &Config, name: &str) -> Result<String> {
-        let exists = |n: &str| skills::names(&self.home).iter().any(|s| s == n);
-        let via_service = config.servers.get(name).and_then(|s| s.skill.as_deref());
-        let name = match via_service {
-            Some(skill) if !exists(name) => skill,
-            _ => name,
-        };
-        Ok(skills::load(&self.home, name)?.body)
+    /// An app's notes in full, and what skills it has. `None` if there's nothing to say.
+    fn introduction(&self, config: &Config, id: &str) -> Option<String> {
+        let app = skills::for_server(&self.home, config, &Index::load(&self.home), id);
+        let mut out = Vec::new();
+        for note in app.notes {
+            out.extend(note.body().ok().filter(|b| !b.is_empty()));
+        }
+        let mut list: Vec<String> = Vec::new();
+        for skill in &app.skills {
+            list.push(format!("- {}: {}", skill.name, skill.description()));
+        }
+        for (name, description) in &app.offered {
+            list.push(format!("- {name}: {description}"));
+        }
+        if !list.is_empty() {
+            let list = list.join("\n");
+            out.push(format!(
+                "Skills for {id} (read one with gw_skill when it fits):\n{list}"
+            ));
+        }
+        Some(out.join("\n\n")).filter(|s| !s.is_empty())
+    }
+
+    /// The introduction, the first time this client touches the app.
+    fn introduce(&self, config: &Config, id: &str) -> Option<ContentBlock> {
+        let first = self.introduced.lock().unwrap().insert(id.to_owned());
+        let text = first.then(|| self.introduction(config, id)).flatten()?;
+        Some(ContentBlock::text(format!(
+            "About {id}, from the user:\n\n{text}"
+        )))
+    }
+
+    /// Open an app, or read a skill or one of its files.
+    async fn skill(&self, config: &Config, name: &str) -> Result<String> {
+        let servers: Vec<&str> = config.enabled().map(|(id, _)| id.as_str()).collect();
+        // `gmail` also opens `gmail-work`, if that's the only one.
+        let goes_by = |id: &&str| skills::names_for(config, id).iter().any(|n| n == name);
+        let app = servers.iter().find(|id| **id == name);
+        let app = app.or_else(|| servers.iter().find(|id| goes_by(id)));
+        if let Some(&id) = app {
+            self.introduced.lock().unwrap().insert(id.to_owned());
+            return Ok(self.introduction(config, id).unwrap_or_else(|| {
+                format!("No notes or skills for {id}. Find its tools with gw_search.")
+            }));
+        }
+        if let Some(skill) = skills::read(&self.home, name) {
+            return skill;
+        }
+        // One that the app itself offers.
+        let mut parts = name.splitn(3, '/');
+        if let (Some(id), Some(skill)) = (parts.next(), parts.next())
+            && config.server(id).is_ok()
+            && let offered = Index::load(&self.home).skills.remove(id)
+            && let Some(found) = offered.into_iter().flatten().find(|s| s.name == skill)
+        {
+            let file = parts.next();
+            let read = self.manager.read_skill(config, id, &found.uri, file);
+            let (text, files) = read.await?;
+            return Ok(match file {
+                Some(_) => text,
+                None => text + &skills::footer(name, Some(id), &files),
+            });
+        }
+        bail!("no app or skill named {name} (see gw_skills)")
     }
 
     fn search(
@@ -232,9 +323,16 @@ impl Gateway {
         }
         let index = Index::load(&self.home);
         let limit = if query.is_some() { 10 } else { 100 };
-        let hits = index.search(&self.home, config, query.unwrap_or(""), service, limit);
+        let hits = index.search(config, query.unwrap_or(""), service, limit);
         let mut out = String::new();
+        let mut new_apps: Vec<&str> = Vec::new();
         for (id, tool) in hits {
+            if !new_apps.contains(&id)
+                && !self.introduced.lock().unwrap().contains(id)
+                && self.introduction(config, id).is_some()
+            {
+                new_apps.push(id);
+            }
             let description = tool.description.as_deref().unwrap_or("");
             let line: String = description
                 .lines()
@@ -253,16 +351,24 @@ impl Gateway {
         if out.is_empty() {
             out.push_str("No matching tools. Try other words, or `service` alone.\n");
         }
-        let unindexed: Vec<&str> = config
-            .enabled()
-            .map(|(id, _)| id.as_str())
-            .filter(|id| !index.servers.contains_key(*id))
-            .collect();
-        if !unindexed.is_empty() {
+        if !new_apps.is_empty() {
+            let apps = new_apps.join("`, `");
             out.push_str(&format!(
-                "Not searchable until the user runs `gw index`: {}\n",
-                unindexed.join(", ")
+                "Before using these, open with gw_skill: `{apps}`\n"
             ));
+        }
+        let problems = self.problems(config, &index);
+        for (id, _) in config.enabled() {
+            if service.is_some_and(|s| s != id) {
+                continue;
+            }
+            match problems.get(id) {
+                Some(problem) => out.push_str(&format!("{id} is not ready: {problem}\n")),
+                None if !index.servers.contains_key(id) => out.push_str(&format!(
+                    "{id} isn't searchable until the user runs `gw index {id}`\n"
+                )),
+                None => {}
+            }
         }
         Ok(text(out))
     }
@@ -291,12 +397,14 @@ impl Gateway {
             Decision::Confirm => "asks the user first",
             Decision::Deny => "blocked",
         };
-        Ok(text(serde_json::to_string(&json!({
+        let mut result = text(serde_json::to_string(&json!({
             "tool": tool_id,
             "policy": policy,
             "description": tool.description,
             "args": tool.input_schema,
-        }))?))
+        }))?);
+        result.content.extend(self.introduce(config, &id));
+        Ok(result)
     }
 
     async fn call(
@@ -378,6 +486,8 @@ impl Gateway {
                 }
             }
         }
-        self.manager.call(config, &id, &tool.name, args).await
+        let mut result = self.manager.call(config, &id, &tool.name, args).await?;
+        result.content.extend(self.introduce(config, &id));
+        Ok(result)
     }
 }

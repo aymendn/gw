@@ -44,10 +44,7 @@ pub async fn run(home: &GwHome) -> Result<()> {
         });
     }
 
-    let gateway = Gateway {
-        home: home.clone(),
-        manager: Arc::new(Manager::new(home)),
-    };
+    let gateway = Gateway::new(home, Arc::new(Manager::new(home)));
     let clients = Arc::new(AtomicUsize::new(0));
     let quit = Arc::new(tokio::sync::Notify::new());
     let mut term = signal(SignalKind::terminate())?;
@@ -59,7 +56,7 @@ pub async fn run(home: &GwHome) -> Result<()> {
         tokio::select! {
             conn = clients_socket.accept() => {
                 let (stream, _) = conn?;
-                let (gateway, count) = (gateway.clone(), Connected::new(&clients));
+                let (gateway, count) = (gateway.for_client(), Connected::new(&clients));
                 tokio::spawn(async move {
                     let _count = count;
                     if let Ok(service) = serve_server(gateway, stream).await {

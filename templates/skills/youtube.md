@@ -1,15 +1,9 @@
----
-tags: video, channel, subscription
-aliases:
-  list_subscriptions: my channels following
-  list_channel_activities: new latest uploads
-  get_video_transcript: summarize what said
----
 # YouTube
 
-- **"Anything new?":** `list_subscriptions` with the user's `channel_id` (page through all;
-  their subscriptions must be public), then `list_channel_activities` for the channels that
-  matter. Report title, channel and one line on why it may matter. Skip Shorts unless asked.
-  Save the channel id in this skill once you know it.
-- **Summaries:** `get_video_transcript`, then the key points with timestamps.
-- `search_content` uses 100 of the 10,000 daily quota units; most other calls use 1.
+- **"Anything new?":** `list_subscriptions` with my `channel_id` (all pages; my
+  subscriptions must be public), then `list_channel_activities` for the channels that
+  matter. Title, channel, and a line on why it's worth watching. No Shorts.
+  Once you know my channel id, write it in these notes.
+- **"What does it say?":** `get_video_transcript`, then the answer first, then key points
+  with timestamps. Say so if there's no transcript; don't guess from the title.
+- **Quota:** `search_content` uses 100 of 10,000 units a day, most others 1.

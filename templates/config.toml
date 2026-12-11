@@ -1,6 +1,9 @@
 # gw config. Add apps with `gw add`; edits here apply right away.
 # Secrets never go in this file: only `secret:<name>`, stored with `gw secret set <name>`.
 
-idle_minutes = 10     # stop a server after this long unused
-confirm = "dialog"    # ask you before anything that sends, changes or deletes
-                      # "deny" = read-only gateway, "off" = never ask
+# Stop a server after this long unused.
+idle_minutes = 10
+
+# Before anything that sends, changes or deletes: "dialog" asks you, "deny" refuses,
+# "off" never asks.
+confirm = "dialog"

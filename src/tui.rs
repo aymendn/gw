@@ -1,25 +1,32 @@
 //! `gw tui`: your apps, adding more, secrets, skills and the call log.
 //!
-//! Anything that needs a prompt, a browser or an editor leaves the TUI, runs the same
-//! `gw` command you would type, and comes back.
+//! Anything that needs a prompt or a browser leaves the TUI, runs the same `gw` command you
+//! would type, and comes back. Skills and the config are edited right here.
 
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::layout::{Constraint, Layout};
+use ratatui::crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
+use ratatui::crossterm::execute;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::Line;
-use ratatui::widgets::{Block, List, ListState, Paragraph, Tabs};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, List, ListState, Padding, Paragraph, Tabs, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::audit;
-use crate::config::valid_id;
+use crate::config::{Config, valid_id};
+use crate::editor::Editor;
 use crate::home::GwHome;
+use crate::index::Index;
 use crate::manage::{self, ServerRow};
+use crate::skills::{self, Skill};
 use crate::vault::Vault;
-use crate::{catalog, keystore, passphrase, skills};
+use crate::{audit, catalog, packs};
 
 const TABS: [&str; 5] = ["Apps", "Add", "Secrets", "Skills", "Log"];
 const SERVERS: usize = 0;
@@ -35,15 +42,22 @@ struct App {
     servers: Vec<ServerRow>,
     /// Names only. `Err` explains why they can't be listed.
     secrets: Result<Vec<String>, String>,
-    skills: Vec<String>,
+    skills: Vec<SkillRow>,
     audit: Vec<audit::Entry>,
+    /// The right half of the screen, and whether keys go there.
+    editor: Option<Editor>,
+    editing: bool,
+    /// Saving failed; leaving again throws the edits away.
+    unsaved: bool,
+    /// Where the list is on screen.
+    list_area: Rect,
     /// What's typed in the Add tab, and the apps it finds.
     query: String,
     found: Vec<(String, catalog::App)>,
     message: String,
     /// Asking for the name of a new secret or skill.
     naming: Option<String>,
-    /// Secret waiting for a yes/no.
+    /// Secret or skill waiting for a yes/no.
     deleting: Option<String>,
 }
 
@@ -53,20 +67,156 @@ enum Action {
     Quit,
     /// Leave the TUI, run `gw <args>`, come back.
     Gw(Vec<String>),
-    Edit(std::path::PathBuf),
+}
+
+/// A line in the Skills tab.
+#[derive(Debug, PartialEq)]
+enum SkillRow {
+    /// An app, which is also its notes.
+    Notes {
+        app: String,
+        skill: Option<Skill>,
+    },
+    Skill(Skill),
+    /// Comes with the app: (name, description).
+    Offered(String, String),
+    /// Could be downloaded.
+    Missing(String),
+}
+
+fn skill_rows(home: &GwHome) -> Vec<SkillRow> {
+    let config = Config::load(home).unwrap_or_default();
+    let (apps, general) = skills::overview(home, &config, &Index::load(home));
+    let mut rows = Vec::new();
+    for app in apps {
+        let mut notes = app.notes;
+        let at = notes.iter().position(|s| s.name == app.name);
+        rows.push(SkillRow::Notes {
+            skill: at.map(|i| notes.remove(i)),
+            app: app.name,
+        });
+        rows.extend(notes.into_iter().map(SkillRow::Skill));
+        rows.extend(app.skills.into_iter().map(SkillRow::Skill));
+        let offered = app.offered.into_iter();
+        rows.extend(offered.map(|(name, about)| SkillRow::Offered(name, about)));
+        rows.extend(app.missing.into_iter().map(SkillRow::Missing));
+    }
+    // Left over: general skills, and those of apps that aren't connected.
+    let of_apps: Vec<String> = general
+        .iter()
+        .filter_map(|s| s.app().map(str::to_owned))
+        .collect();
+    let (apps, general): (Vec<_>, Vec<_>) = general
+        .into_iter()
+        .partition(|s| s.app().is_some() || of_apps.contains(&s.name));
+    for skill in apps {
+        let app = skill.app().unwrap_or(&skill.name).to_owned();
+        let known = |r: &SkillRow| matches!(r, SkillRow::Notes { app: a, .. } if *a == app);
+        if skill.app().is_none() {
+            let skill = Some(skill);
+            rows.push(SkillRow::Notes { app, skill });
+        } else {
+            if !rows.iter().any(known) {
+                rows.push(SkillRow::Notes { app, skill: None });
+            }
+            rows.push(SkillRow::Skill(skill));
+        }
+    }
+    rows.extend(general.into_iter().map(SkillRow::Skill));
+    rows
+}
+
+impl SkillRow {
+    /// The skill's file, if it's one to edit.
+    fn file(&self, home: &GwHome) -> Option<(PathBuf, String)> {
+        match self {
+            Self::Skill(s) | Self::Notes { skill: Some(s), .. } => {
+                Some((s.path.clone(), s.name.clone()))
+            }
+            Self::Notes { app, skill: None } => {
+                Some((home.skills().join(format!("{app}.md")), app.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    fn line(&self) -> Line<'static> {
+        let dim = Style::new().fg(Color::DarkGray);
+        // Under its app, an app's skill needs no prefix.
+        let short = |name: &str| format!("  {}", name.split_once('/').map_or(name, |(_, n)| n));
+        match self {
+            Self::Notes { app, skill } => {
+                let hint = if skill.is_some() {
+                    ""
+                } else {
+                    "  no notes yet"
+                };
+                let bold = Style::new().add_modifier(Modifier::BOLD);
+                Line::from(vec![
+                    Span::styled(app.clone(), bold),
+                    Span::styled(hint, dim),
+                ])
+            }
+            Self::Skill(s) if s.app().is_some() => Line::from(short(&s.name)),
+            Self::Skill(s) => Line::from(s.name.clone()),
+            Self::Offered(name, _) => Line::from(vec![
+                Span::raw(short(name)),
+                Span::styled("  from the app", dim),
+            ]),
+            Self::Missing(name) => Line::styled(format!("{}  + add", short(name)), dim),
+        }
+    }
+
+    fn about(&self) -> String {
+        match self {
+            Self::Offered(_, about) => {
+                format!("{about}\n\nThis comes with the app and is always up to date.")
+            }
+            Self::Missing(name) => {
+                let app = name.split('/').next().unwrap_or_default();
+                format!(
+                    "Published by the makers of {app}.\n\nPress enter to add it. For all of them: gw skills add {app}"
+                )
+            }
+            _ => String::new(),
+        }
+    }
 }
 
 pub fn run(home: &GwHome) -> Result<()> {
-    // Unlock first, while prompting is still easy.
+    // Before the screen is taken over, in case an old vault needs moving (it may ask).
     if Vault::exists(home) {
-        let keys = keystore::default_store()?;
-        Vault::open(home, keys.as_ref(), passphrase::existing)?;
+        Vault::open(home)?;
     }
     let mut app = App::new(home.clone());
-    let mut terminal = ratatui::init();
+    let mut terminal = start();
+    let on_panic = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        end();
+        on_panic(info);
+    }));
     let result = app.main_loop(&mut terminal);
-    ratatui::restore();
+    end();
     result
+}
+
+fn start() -> DefaultTerminal {
+    let terminal = ratatui::init();
+    let _ = execute!(
+        std::io::stdout(),
+        event::EnableMouseCapture,
+        event::EnableBracketedPaste
+    );
+    terminal
+}
+
+fn end() {
+    let _ = execute!(
+        std::io::stdout(),
+        event::DisableBracketedPaste,
+        event::DisableMouseCapture
+    );
+    ratatui::restore();
 }
 
 impl App {
@@ -80,6 +230,10 @@ impl App {
             secrets: Ok(Vec::new()),
             skills: Vec::new(),
             audit: Vec::new(),
+            editor: None,
+            editing: false,
+            unsaved: false,
+            list_area: Rect::default(),
             query: String::new(),
             found: catalog::search(""),
             message: String::new(),
@@ -101,19 +255,75 @@ impl App {
         if self.tab == SECRETS {
             self.secrets = self.secret_names().map_err(|e| format!("{e:#}"));
         }
-        self.skills = skills::names(&self.home);
+        self.skills = skill_rows(&self.home);
         self.audit = audit::recent(&self.home, 200);
         let last = self.len().saturating_sub(1);
         self.list
             .select(Some(self.list.selected().unwrap_or(0).min(last)));
+        self.show_selected();
+    }
+
+    /// Put the selected skill in the right half of the screen.
+    fn show_selected(&mut self) {
+        if self.editing || self.tab != SKILLS {
+            return;
+        }
+        let Some((path, name)) = self
+            .selected(&self.skills)
+            .and_then(|row| row.file(&self.home))
+        else {
+            self.editor = None;
+            return;
+        };
+        match &mut self.editor {
+            Some(editor) if editor.path == path => editor.reload(),
+            _ => {
+                let hint = format!(
+                    "How do you like {name} used? Write it here in plain words. Agents read it before using {name}."
+                );
+                self.editor = Some(Editor::open(&path, &name, &hint));
+            }
+        }
+    }
+
+    /// Save and go back to the list. False if it couldn't be saved.
+    fn stop_editing(&mut self) -> bool {
+        let Some(editor) = &mut self.editor else {
+            self.editing = false;
+            return true;
+        };
+        let was_changed = editor.changed();
+        if !self.unsaved
+            && let Err(e) = editor.save()
+        {
+            self.message =
+                format!("Not saved: {e:#}. Esc again discards your changes, ctrl+s saves them.");
+            self.unsaved = true;
+            return false;
+        }
+        let path = editor.path.clone();
+        if was_changed && !self.unsaved {
+            self.message = "Saved.".into();
+        }
+        (self.editing, self.unsaved) = (false, false);
+        self.editor = None;
+        self.refresh();
+        if self.tab == SKILLS {
+            // A new skill now has a line of its own.
+            let is_it = |row: &SkillRow| row.file(&self.home).is_some_and(|(p, _)| p == path);
+            if let Some(i) = self.skills.iter().position(is_it) {
+                self.list.select(Some(i));
+            }
+            self.show_selected();
+        }
+        true
     }
 
     fn secret_names(&self) -> Result<Vec<String>> {
         if !Vault::exists(&self.home) {
             anyhow::bail!("gw isn't set up yet. Press v to set it up.");
         }
-        let keys = keystore::default_store()?;
-        let vault = Vault::open(&self.home, keys.as_ref(), passphrase::without_prompt)?;
+        let vault = Vault::open(&self.home)?;
         Ok(vault.data.secrets.keys().cloned().collect())
     }
 
@@ -137,39 +347,33 @@ impl App {
                 }
                 continue;
             }
-            let Event::Key(key) = event::read()? else {
-                continue;
+            let action = match event::read()? {
+                Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key),
+                Event::Mouse(mouse) => self.mouse(mouse),
+                Event::Paste(text) => {
+                    self.paste(&text);
+                    Action::None
+                }
+                _ => Action::None,
             };
-            if key.kind != KeyEventKind::Press {
-                continue;
-            }
-            match self.key(key) {
+            match action {
                 Action::None => {}
                 Action::Quit => return Ok(()),
                 Action::Gw(args) => {
                     let mut cmd = Command::new(std::env::current_exe()?);
                     cmd.args(args).env("GW_HOME", self.home.root());
-                    self.leave_and_run(terminal, cmd, true);
-                }
-                Action::Edit(path) => {
-                    let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".into());
-                    // $EDITOR may hold arguments, as in `code --wait`.
-                    let mut cmd = Command::new("/bin/sh");
-                    cmd.args(["-c", "exec $0 \"$1\"", &editor]).arg(path);
-                    self.leave_and_run(terminal, cmd, false);
+                    self.leave_and_run(terminal, cmd);
                 }
             }
         }
     }
 
-    fn leave_and_run(&mut self, terminal: &mut DefaultTerminal, mut cmd: Command, pause: bool) {
-        ratatui::restore();
+    fn leave_and_run(&mut self, terminal: &mut DefaultTerminal, mut cmd: Command) {
+        end();
         let result = cmd.status().context("could not run it");
-        if pause {
-            println!("\nPress Enter to go back.");
-            let _ = std::io::stdin().read_line(&mut String::new());
-        }
-        *terminal = ratatui::init();
+        println!("\nPress Enter to go back.");
+        let _ = std::io::stdin().read_line(&mut String::new());
+        *terminal = start();
         self.message = match result {
             Ok(status) if status.success() => String::new(),
             Ok(status) => format!("Command failed ({status})"),
@@ -183,6 +387,10 @@ impl App {
     }
 
     fn key(&mut self, key: KeyEvent) -> Action {
+        if self.editing {
+            self.editing_key(key);
+            return Action::None;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             return match key.code {
                 KeyCode::Char('c') => Action::Quit,
@@ -190,10 +398,19 @@ impl App {
             };
         }
         if let Some(name) = self.deleting.take() {
-            return match key.code {
-                KeyCode::Char('y') => Action::Gw(vec!["secret".into(), "rm".into(), name]),
-                _ => Action::None,
+            if key.code != KeyCode::Char('y') {
+                return Action::None;
+            }
+            if self.tab == SECRETS {
+                return Action::Gw(vec!["secret".into(), "rm".into(), name]);
+            }
+            self.message = match packs::delete(&self.home, &name) {
+                Ok(()) => format!("Deleted {name}."),
+                Err(e) => format!("{e:#}"),
             };
+            self.editor = None;
+            self.refresh();
+            return Action::None;
         }
         if self.naming.is_some() {
             return self.naming_key(key.code);
@@ -213,14 +430,18 @@ impl App {
             }
             (_, KeyCode::Char(c @ '1'..='5')) => self.go(c as usize - '1' as usize),
             (_, KeyCode::Down | KeyCode::Char('j')) => {
-                let next = self.list.selected().map_or(0, |i| i + 1);
-                self.list
-                    .select(Some(next.min(self.len().saturating_sub(1))));
+                self.select(self.list.selected().map_or(0, |i| i + 1));
             }
-            (_, KeyCode::Up | KeyCode::Char('k')) => self.list.select_previous(),
+            (_, KeyCode::Up | KeyCode::Char('k')) => {
+                self.select(self.list.selected().unwrap_or(0).saturating_sub(1));
+            }
             (_, KeyCode::Char('r')) => self.refresh(),
 
-            (SERVERS, KeyCode::Char('c')) => return Action::Edit(self.home.config()),
+            (SERVERS, KeyCode::Char('c')) => {
+                let editor = Editor::open(&self.home.config(), "config.toml", "");
+                self.editor = Some(editor.check(|text| Config::parse(text).map(drop)));
+                self.editing = true;
+            }
             (SERVERS, KeyCode::Char(c @ ('a' | 'i' | 's'))) => {
                 let Some(server) = self.selected(&self.servers) else {
                     return Action::None;
@@ -240,7 +461,6 @@ impl App {
             (SECRETS, KeyCode::Char('v')) if !Vault::exists(&self.home) => {
                 return gw(&["setup", "--no-agents"]);
             }
-            (SECRETS, KeyCode::Char('v')) => return gw(&["vault", "unlock"]),
             (SECRETS | SKILLS, KeyCode::Char('n')) => self.naming = Some(String::new()),
             (SECRETS, KeyCode::Enter) => {
                 if let Some(name) = self.secrets.as_ref().ok().and_then(|s| self.selected(s)) {
@@ -255,9 +475,115 @@ impl App {
                     .and_then(|s| self.selected(s))
                     .cloned();
             }
-            (SKILLS, KeyCode::Enter) => {
-                if let Some(name) = self.selected(&self.skills) {
-                    return Action::Edit(self.home.skills().join(format!("{name}.md")));
+            (SKILLS, KeyCode::Char('d')) => {
+                self.deleting = match self.selected(&self.skills) {
+                    Some(SkillRow::Skill(s) | SkillRow::Notes { skill: Some(s), .. }) => {
+                        Some(s.name.clone())
+                    }
+                    _ => None,
+                };
+            }
+            (SKILLS, KeyCode::Enter) => match self.selected(&self.skills) {
+                Some(SkillRow::Missing(name)) => return gw(&["skills", "add", name]),
+                _ => self.editing = self.editor.is_some(),
+            },
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn select(&mut self, i: usize) {
+        self.list.select(Some(i.min(self.len().saturating_sub(1))));
+        self.show_selected();
+    }
+
+    fn editing_key(&mut self, key: KeyEvent) {
+        let ctrl = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
+        match key.code {
+            KeyCode::Esc => drop(self.stop_editing()),
+            KeyCode::Char('s') if ctrl => {
+                self.unsaved = false;
+                let saved = self.editor.as_mut().map_or(Ok(()), Editor::save);
+                self.message = match saved {
+                    Ok(()) => "Saved.".into(),
+                    Err(e) => format!("Not saved: {e:#}."),
+                };
+            }
+            _ => {
+                self.unsaved = false;
+                self.message.clear();
+                if let Some(editor) = &mut self.editor {
+                    editor.key(key);
+                }
+            }
+        }
+    }
+
+    fn paste(&mut self, text: &str) {
+        let line = text.lines().next().unwrap_or_default().trim();
+        if self.editing {
+            if let Some(editor) = &mut self.editor {
+                editor.paste(text);
+            }
+        } else if let Some(name) = &mut self.naming {
+            name.push_str(line);
+        } else if self.tab == ADD {
+            self.query.push_str(line);
+            self.found = catalog::search(&self.query);
+            self.list.select(Some(0));
+        }
+    }
+
+    fn mouse(&mut self, event: MouseEvent) -> Action {
+        let at = Position {
+            x: event.column,
+            y: event.row,
+        };
+        let on_text = self.editor.as_ref().is_some_and(|e| e.contains(at.x, at.y));
+        let on_list = self.list_area.contains(at);
+        match event.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if on_list && !self.editing => {
+                let i = self.list.selected().unwrap_or(0);
+                self.select(match event.kind {
+                    MouseEventKind::ScrollUp => i.saturating_sub(1),
+                    _ => i + 1,
+                });
+            }
+            MouseEventKind::Down(MouseButton::Left) if !on_text => {
+                let tab = (at.y == 0).then(|| tab_at(at.x)).flatten();
+                let row = on_list.then(|| usize::from(at.y - self.list_area.y));
+                let row = row
+                    .map(|r| r + self.list.offset())
+                    .filter(|r| *r < self.len());
+                if tab.is_none() && row.is_none() {
+                    return Action::None;
+                }
+                (self.naming, self.deleting) = (None, None);
+                if self.editing && !self.stop_editing() {
+                    return Action::None;
+                }
+                self.message.clear();
+                if let Some(tab) = tab {
+                    self.go(tab);
+                } else if let Some(row) = row {
+                    // Clicking it once more opens it.
+                    let again = self.list.selected() == Some(row);
+                    self.select(row);
+                    if again && matches!(self.tab, ADD | SKILLS) {
+                        return self.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                    }
+                }
+            }
+            _ if self.editing || on_text => {
+                if matches!(event.kind, MouseEventKind::Down(_)) {
+                    (self.naming, self.deleting) = (None, None);
+                    self.editing = true;
+                    self.message.clear();
+                }
+                if let Some(editor) = &mut self.editor {
+                    editor.mouse(event);
                 }
             }
             _ => {}
@@ -301,13 +627,22 @@ impl App {
             KeyCode::Char(c) => name.push(c),
             KeyCode::Enter => {
                 let name = self.naming.take().unwrap_or_default();
-                if !valid_id(&name) {
+                let parts: Vec<&str> = name.split('/').collect();
+                let most = if self.tab == SKILLS { 2 } else { 1 };
+                if parts.len() > most || !parts.iter().all(|p| valid_id(p)) {
                     self.message = "Names use letters, digits, '-' and '_'.".into();
                 } else if self.tab == SECRETS {
                     return Action::Gw(vec!["secret".into(), "set".into(), name]);
+                } else if skills::find(&self.home, &name).is_some() {
+                    self.message = format!("There is already a skill named {name}.");
                 } else {
-                    let _ = std::fs::create_dir_all(self.home.skills());
-                    return Action::Edit(self.home.skills().join(format!("{name}.md")));
+                    let path = self.home.skills().join(format!("{name}.md"));
+                    let mut editor = Editor::open(&path, &name, "");
+                    editor.insert(&format!(
+                        "---\ndescription: What it's for. Agents see only this line until they need it.\n---\n\n# {name}\n\n"
+                    ));
+                    self.editor = Some(editor);
+                    self.editing = true;
                 }
             }
             _ => {}
@@ -317,6 +652,7 @@ impl App {
 
     fn go(&mut self, tab: usize) {
         self.tab = tab;
+        self.editor = None;
         self.list.select(Some(0));
         self.refresh();
     }
@@ -336,7 +672,7 @@ impl App {
                     .collect(),
                 Err(_) => Vec::new(),
             },
-            SKILLS => self.skills.iter().map(|n| Line::from(n.clone())).collect(),
+            SKILLS => self.skills.iter().map(SkillRow::line).collect(),
             _ => self.audit.iter().map(audit_line).collect(),
         }
     }
@@ -371,33 +707,58 @@ impl App {
         frame.render_widget(tabs, top);
 
         let title = match self.tab {
+            SERVERS => format!(" gw service: {} ", self.service),
             ADD => format!(" Search: {}\u{258f} ", self.query),
-            _ => format!(" gw service: {} ", self.service),
+            _ => String::new(),
         };
         let block = Block::bordered().title(title);
         let rows = self.rows();
+        // A list on the left and what's selected on the right, if there's room.
+        let split = self.editor.is_some() || (self.tab == SKILLS && !rows.is_empty());
+        let [left, right] = match split {
+            false => [body, Rect::ZERO],
+            true if body.width < 70 && self.editing => [Rect::ZERO, body],
+            true if body.width < 70 => [body, Rect::ZERO],
+            true => Layout::horizontal([Constraint::Length(34), Constraint::Min(30)]).areas(body),
+        };
+        self.list_area = block.inner(left);
         if rows.is_empty() {
-            frame.render_widget(Paragraph::new(self.empty_text()).block(block), body);
+            let text = Paragraph::new(self.empty_text()).wrap(Wrap { trim: false });
+            frame.render_widget(text.block(block), left);
         } else {
             let list = List::new(rows)
                 .block(block)
                 .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
-            frame.render_stateful_widget(list, body, &mut self.list);
+            frame.render_stateful_widget(list, left, &mut self.list);
+        }
+        if let Some(editor) = &mut self.editor {
+            editor.draw(frame, right, self.editing);
+        } else if let Some(row) = self.selected(&self.skills).filter(|_| split) {
+            let block = Block::bordered().padding(Padding::horizontal(1));
+            let text = Paragraph::new(row.about()).wrap(Wrap { trim: false });
+            frame.render_widget(text.block(block), right);
         }
 
         let keys = match self.tab {
             SERVERS => "a sign in · i index · s stop · c edit config",
             ADD => "type to search · enter add",
-            SECRETS => "n new · enter change · d delete · v unlock",
-            SKILLS => "n new · enter edit",
+            SECRETS => "n new · enter change · d delete",
+            SKILLS => "enter, or click the text, to edit · n new · d delete",
             _ => "newest first",
         };
         let footer = if let Some(name) = &self.naming {
-            format!("Name: {name}▏  (enter to continue, esc to cancel)")
+            let more = match self.tab {
+                SKILLS => "app/name for an app's skill, ",
+                _ => "",
+            };
+            format!("Name: {name}▏  ({more}enter to continue, esc to cancel)")
         } else if let Some(name) = &self.deleting {
-            format!("Delete secret {name}? y to delete, any other key to keep it")
+            format!("Delete {name}? y to delete, any other key to keep it")
         } else if !self.message.is_empty() {
             self.message.clone()
+        } else if self.editing {
+            "esc done (saves) · ctrl+z undo · ctrl+a select all · ctrl+c/x/v copy, cut, paste"
+                .into()
         } else {
             format!("{keys} · tab switch · r refresh · q quit")
         };
@@ -405,20 +766,44 @@ impl App {
     }
 }
 
+/// Which tab is drawn at this column: names with a space around, and a line between.
+fn tab_at(x: u16) -> Option<usize> {
+    let mut left = 0;
+    for (i, name) in TABS.iter().enumerate() {
+        let right = left + name.len() as u16 + 2;
+        if (left..right).contains(&x) {
+            return Some(i);
+        }
+        left = right + 1;
+    }
+    None
+}
+
 fn server_line(s: &ServerRow) -> Line<'static> {
     let tools = s
         .tools
         .map_or("not indexed".into(), |n| format!("{n} tools"));
-    let skill = s.skill.as_deref().unwrap_or("no skill");
+    let skills = match s.skills {
+        0 => String::new(),
+        1 => "1 skill".into(),
+        n => format!("{n} skills"),
+    };
     let style = match (s.enabled, s.running) {
         (false, _) => Style::new().fg(Color::DarkGray),
         (true, true) => Style::new().fg(Color::Green),
         (true, false) => Style::new(),
     };
-    Line::styled(
-        format!("{:<24} {:<12} {tools:<14} {skill}", s.id, s.state),
+    let mut line = Line::styled(
+        format!("{:<24} {:<12} {tools:<14} {skills:<10}", s.id, s.state),
         style,
-    )
+    );
+    if let Some(problem) = &s.problem {
+        line.push_span(Span::styled(
+            format!("not ready: {problem}"),
+            Style::new().fg(Color::Yellow),
+        ));
+    }
+    line
 }
 
 fn audit_line(e: &audit::Entry) -> Line<'static> {
@@ -511,11 +896,100 @@ mod tests {
         assert!(screen(&mut app).contains("Names use"));
 
         press(&mut app, KeyCode::Char('4'));
-        assert!(
-            matches!(press(&mut app, KeyCode::Enter), Action::Edit(p) if p.ends_with("skills/gmail.md"))
-        );
+        assert!(screen(&mut app).contains("gmail"));
         press(&mut app, KeyCode::Char('5'));
         assert!(screen(&mut app).contains("No calls yet"));
         assert!(matches!(press(&mut app, KeyCode::Char('q')), Action::Quit));
+    }
+
+    fn click(app: &mut App, x: u16, y: u16) -> Action {
+        let event = |kind| MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        };
+        screen(app); // clicks land on what was drawn
+        let action = app.mouse(event(MouseEventKind::Down(MouseButton::Left)));
+        app.mouse(event(MouseEventKind::Up(MouseButton::Left)));
+        action
+    }
+
+    fn type_in(app: &mut App, text: &str) {
+        for c in text.chars() {
+            press(app, KeyCode::Char(c));
+        }
+    }
+
+    #[test]
+    fn skills_are_edited_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = GwHome::at(dir.path());
+        home.ensure().unwrap();
+        std::fs::create_dir_all(home.skills().join("notion")).unwrap();
+        let file = |name: &str| home.skills().join(name);
+        std::fs::write(file("notion/plan.md"), "Plan things.\n").unwrap();
+        std::fs::write(file("brief.md"), "Be brief.\n").unwrap();
+        let config = "[servers.notion]\nurl=\"https://a.com\"\n";
+        std::fs::write(home.config(), config).unwrap();
+        let mut app = App::new(home.clone());
+
+        // By mouse: the tab, a skill (shown at once), its text.
+        assert_eq!(tab_at(1), Some(0));
+        let column = TABS[..SKILLS].iter().map(|t| t.len() + 3).sum::<usize>() + 1;
+        click(&mut app, column as u16, 0);
+        let s = screen(&mut app);
+        assert!(
+            s.contains("no notes yet") && s.contains("  plan") && s.contains("+ add"),
+            "{s}"
+        );
+        click(&mut app, 4, 3);
+        assert!(screen(&mut app).contains("Plan things.") && !app.editing);
+        click(&mut app, 80, 2);
+        assert!(app.editing, "{}", screen(&mut app));
+        type_in(&mut app, " q1 tab");
+        press(&mut app, KeyCode::Esc);
+        let read = |name: &str| std::fs::read_to_string(file(name)).unwrap();
+        assert_eq!(read("notion/plan.md"), "Plan things. q1 tab\n");
+        assert!(!app.editing);
+
+        // Notes on an app start empty; moving to another skill saves them.
+        click(&mut app, 4, 2);
+        assert!(screen(&mut app).contains("How do you like"));
+        press(&mut app, KeyCode::Enter);
+        type_in(&mut app, "Politely");
+        click(&mut app, 4, 3);
+        assert_eq!(read("notion.md"), "Politely\n");
+        assert!(!app.editing && screen(&mut app).contains("Plan things."));
+
+        // One that isn't here yet is added by enter, not edited.
+        click(&mut app, 4, 4);
+        assert!(screen(&mut app).contains("makers of notion"));
+        let action = press(&mut app, KeyCode::Enter);
+        assert!(
+            matches!(&action, Action::Gw(a) if a[..2] == ["skills", "add"] && a[2].starts_with("notion/"))
+        );
+
+        // A new one, then away with it.
+        press(&mut app, KeyCode::Char('n'));
+        type_in(&mut app, "notion/mine");
+        press(&mut app, KeyCode::Enter);
+        app.paste("Do\nthis");
+        press(&mut app, KeyCode::Esc);
+        assert!(read("notion/mine.md").ends_with("# notion/mine\n\nDo\nthis\n"));
+        assert!(screen(&mut app).contains("this"));
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Char('y'));
+        assert!(!file("notion/mine.md").exists());
+
+        // The config, which must stay valid.
+        press(&mut app, KeyCode::Char('1'));
+        press(&mut app, KeyCode::Char('c'));
+        type_in(&mut app, "oops ");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.editing && screen(&mut app).contains("Not saved"));
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.editing && app.editor.is_none());
+        assert_eq!(std::fs::read_to_string(home.config()).unwrap(), config);
     }
 }

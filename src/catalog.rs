@@ -1,21 +1,26 @@
 //! Apps that can be added by name. The list is `templates/apps.toml`.
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
 const APPS: &str = include_str!("../templates/apps.toml");
 
-/// Starter skills, written to `~/.gw/skills` when an app that uses one is added.
-const SKILLS: &[(&str, &str)] = &[
+/// Starter notes, written to `~/.gw/skills` when the app is added.
+const NOTES: &[(&str, &str)] = &[
     ("gmail", include_str!("../templates/skills/gmail.md")),
     ("calendar", include_str!("../templates/skills/calendar.md")),
     ("ticktick", include_str!("../templates/skills/ticktick.md")),
     ("clickup", include_str!("../templates/skills/clickup.md")),
+    ("notion", include_str!("../templates/skills/notion.md")),
     ("apify", include_str!("../templates/skills/apify.md")),
     ("youtube", include_str!("../templates/skills/youtube.md")),
 ];
+
+/// A general skill to start with, and to show what one looks like.
+pub const DAILY_BRIEF: &str = include_str!("../templates/skills/daily-brief.md");
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,8 +30,9 @@ pub struct App {
     /// Extra words to find it by.
     #[serde(default)]
     pub tags: String,
+    /// Skills its maker publishes.
     #[serde(default)]
-    pub skill: Option<String>,
+    pub skills: Option<Skills>,
     /// Secret name -> how to get it.
     #[serde(default)]
     pub secrets: BTreeMap<String, String>,
@@ -34,8 +40,47 @@ pub struct App {
     server: toml::Table,
 }
 
-pub fn all() -> BTreeMap<String, App> {
-    toml::from_str(APPS).expect("the built-in app list is checked by a test")
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Skills {
+    /// `owner/repository` on GitHub.
+    pub from: String,
+    /// The ones worth having here, by folder name.
+    pub names: Vec<String>,
+}
+
+pub fn all() -> &'static BTreeMap<String, App> {
+    static ALL: LazyLock<BTreeMap<String, App>> =
+        LazyLock::new(|| toml::from_str(APPS).expect("the built-in app list is checked by a test"));
+    &ALL
+}
+
+/// A built-in app, as added under some name.
+#[derive(Debug, Clone, Copy)]
+pub struct Added<'a> {
+    pub name: &'static str,
+    pub app: &'static App,
+    pub account: Option<&'a str>,
+}
+
+/// Which app `google-tasks-work` is: Google Tasks, account `work`.
+pub fn of(id: &str) -> Option<Added<'_>> {
+    let account = |name: &str| id.strip_prefix(name)?.strip_prefix('-');
+    let (name, app) = all()
+        .iter()
+        .filter(|(name, _)| *name == id || account(name).is_some())
+        .max_by_key(|(name, _)| name.len())?;
+    Some(Added {
+        name,
+        app,
+        account: account(name),
+    })
+}
+
+/// `airtable-filters` is just `filters` among Airtable's skills.
+pub fn short_name<'a>(app: &str, skill: &'a str) -> &'a str {
+    let short = skill.strip_prefix(app).and_then(|s| s.strip_prefix('-'));
+    short.unwrap_or(skill)
 }
 
 /// Apps matching every word of `query`, best first. An empty query matches all.
@@ -46,7 +91,7 @@ pub fn search(query: &str) -> Vec<(String, App)> {
         .map(Into::into)
         .collect();
     let mut hits: Vec<_> = all()
-        .into_iter()
+        .iter()
         .filter_map(|(name, app)| {
             let title = app.title.to_lowercase();
             let rest = format!("{} {}", app.about, app.tags).to_lowercase();
@@ -65,12 +110,14 @@ pub fn search(query: &str) -> Vec<(String, App)> {
             Some((score, name, app))
         })
         .collect();
-    hits.sort_by(|a, b| (b.0, &a.1).cmp(&(a.0, &b.1)));
-    hits.into_iter().map(|(_, name, app)| (name, app)).collect()
+    hits.sort_by(|a, b| (b.0, a.1).cmp(&(a.0, b.1)));
+    hits.into_iter()
+        .map(|(_, name, app)| (name.clone(), app.clone()))
+        .collect()
 }
 
-pub fn get(name: &str) -> Result<App> {
-    all().remove(name).with_context(|| {
+pub fn get(name: &str) -> Result<&'static App> {
+    all().get(name).with_context(|| {
         format!(
             "no app named {name:?}. See `gw apps`, or add any MCP server with `gw add NAME URL`"
         )
@@ -81,11 +128,7 @@ impl App {
     /// The server block for one account. Each account gets its own secrets.
     pub fn server(&self, account: Option<&str>) -> Result<toml::Table> {
         let text = fill(&toml::to_string(&self.server)?, account);
-        let mut server: toml::Table = text.parse()?;
-        if let Some(skill) = &self.skill {
-            server.insert("skill".into(), skill.clone().into());
-        }
-        Ok(server)
+        Ok(text.parse()?)
     }
 
     /// How to get the secret `name`.
@@ -100,8 +143,8 @@ fn fill(text: &str, account: Option<&str>) -> String {
     text.replace("{_account}", &suffix)
 }
 
-pub fn skill(name: &str) -> Option<&'static str> {
-    SKILLS
+pub fn notes(name: &str) -> Option<&'static str> {
+    NOTES
         .iter()
         .find(|(n, _)| *n == name)
         .map(|(_, body)| *body)
@@ -116,7 +159,7 @@ mod tests {
     fn every_app_is_valid() {
         let apps = all();
         assert!(apps.len() > 30);
-        for (name, app) in &apps {
+        for (name, app) in apps {
             assert!(valid_id(name), "{name}");
             for account in [None, Some("work")] {
                 let mut root = toml::Table::new();
@@ -135,10 +178,25 @@ mod tests {
                     );
                 }
             }
-            if let Some(s) = &app.skill {
-                assert!(skill(s).is_some(), "{name}: skill {s}");
+            for s in app.skills.iter().flat_map(|s| &s.names) {
+                assert!(valid_id(short_name(name, s)), "{name}: {s}");
             }
         }
+        for (name, _) in NOTES {
+            assert!(apps.contains_key(*name), "{name}");
+        }
+    }
+
+    #[test]
+    fn recognizes_accounts() {
+        let found = |id| of(id).map(|a| (a.name, a.account));
+        assert_eq!(found("gmail"), Some(("gmail", None)));
+        assert_eq!(found("gmail-work"), Some(("gmail", Some("work"))));
+        assert_eq!(found("google-tasks"), Some(("google-tasks", None)));
+        assert_eq!(found("google-tasks-x"), Some(("google-tasks", Some("x"))));
+        assert_eq!(found("gmailish"), None);
+        assert_eq!(short_name("notion", "meeting-prep"), "meeting-prep");
+        assert_eq!(short_name("airtable", "airtable-filters"), "filters");
     }
 
     #[test]

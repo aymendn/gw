@@ -1,10 +1,10 @@
----
-tags: board, project, task, ticket, sprint
----
-# ClickUp (project work)
+# ClickUp (team work)
 
-- Start with `gw_search` on service `clickup` to see the tools.
-- Find the space and list before creating anything; if the list is unclear, ask.
-- **Board summary:** group by status, flag overdue and unassigned, skip closed tasks.
-- **Creating:** show title, list, assignee and due date first. Search for a duplicate.
-- **Status changes:** use the list's real status names; don't invent one.
+Find the tools with `gw_search` on `clickup`. Other people see and get notified of what
+you do here.
+
+- **Where:** find the space and list before creating anything. If it isn't clear, ask.
+- **Summaries:** group by status. Overdue and unassigned first; leave out closed tasks.
+- **Creating:** search for a duplicate, then show me title, list, assignee and due date.
+- **Status:** use the list's real status names. Don't invent one.
+- **Comments and assigning:** show me the text and the person first.

@@ -1,4 +1,4 @@
-//! The `gw` command, end to end. Never touches the real Keychain, home or agents.
+//! The `gw` command, end to end. Never touches the real home or agents.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -6,8 +6,6 @@ use std::process::{Command, Output, Stdio};
 
 struct Machine {
     dir: tempfile::TempDir,
-    /// Typed whenever the vault asks.
-    code: Option<String>,
     human: String,
 }
 
@@ -15,7 +13,6 @@ impl Machine {
     fn new() -> Self {
         Self {
             dir: tempfile::tempdir().unwrap(),
-            code: None,
             human: "yes".into(),
         }
     }
@@ -30,14 +27,10 @@ impl Machine {
         cmd.args(args)
             .env("HOME", self.home())
             .env("GW_HOME", self.gw_home())
-            .env("GW_KEYSTORE", "file")
             .env("XDG_CONFIG_HOME", self.dir.path().join("config"))
             .env("GW_TEST_HUMAN", &self.human)
             .env("PATH", "/usr/bin:/bin")
             .env_remove("GW_PASSPHRASE");
-        if let Some(code) = &self.code {
-            cmd.env("GW_PASSPHRASE", code);
-        }
         cmd
     }
     fn gw(&self, args: &[&str]) -> Output {
@@ -59,13 +52,8 @@ impl Machine {
             .unwrap();
         child.wait_with_output().unwrap()
     }
-    /// Run the setup and return the recovery code the person saw.
-    fn setup(&mut self) -> (String, String) {
-        let file = self.dir.path().join("seen");
-        self.human = format!("code:{}", file.display());
-        let out = ok(self.gw(&["setup"]));
-        self.human = "yes".into();
-        (std::fs::read_to_string(file).unwrap(), out)
+    fn setup(&self) -> String {
+        ok(self.gw(&["setup"]))
     }
 }
 
@@ -90,74 +78,69 @@ fn err(out: Output) -> String {
 }
 
 #[test]
-fn recovery_code_opens_the_vault_on_another_machine() {
+fn secrets_and_moving_to_another_machine() {
     let mut a = Machine::new();
     assert!(err(a.gw(&["secret", "list"])).contains("gw setup"));
     assert!(ok(a.gw(&["status"])).contains("gw setup"));
-    let (code, out) = a.setup();
-    assert!(code.starts_with("GW-"));
-    assert!(
-        !out.contains(&code),
-        "the code must never reach an agent's terminal"
-    );
+    assert!(a.setup().contains("secrets.json"));
     assert!(!ok(a.gw(&["status"])).contains('!'));
-    assert!(ok(a.gw(&["setup"])).contains("already there"));
+    assert!(a.setup().contains("Already set up"));
 
     // Values: from stdin, a file, or the person. Never silently from a pipe.
-    ok(a.gw_in(&["secret", "set", "one", "--stdin"], "pk_abc\n"));
+    ok(a.gw_in(
+        &["secret", "set", "one", "--stdin"],
+        "pk_abc
+",
+    ));
     let file = a.dir.path().join("value");
-    std::fs::write(&file, "from-file\n").unwrap();
+    std::fs::write(
+        &file,
+        "from-file
+",
+    )
+    .unwrap();
     ok(a.gw(&["secret", "set", "two", "--file", file.to_str().unwrap()]));
     a.human = "secret:typed".into();
     ok(a.gw_in(&["secret", "set", "three"], "ignored"));
     a.human = "yes".into();
-    assert_eq!(ok(a.gw(&["secret", "list"])), "one\nthree\ntwo\n");
+    assert_eq!(
+        ok(a.gw(&["secret", "list"])),
+        "one
+three
+two
+"
+    );
     for (name, value) in [("one", "pk_abc"), ("two", "from-file"), ("three", "typed")] {
         assert_eq!(ok(a.gw(&["secret", "get", name])), value);
     }
     assert!(err(a.gw(&["secret", "set", "../bad", "--stdin"])).contains("secret names"));
 
-    // Reading a secret needs the person's yes.
+    // Reading a secret through gw needs the person's yes.
     for no in ["no", "nobody"] {
         a.human = no.into();
         assert!(err(a.gw(&["secret", "get", "one"])).contains("not approved"));
     }
     a.human = "yes".into();
-    let raw = std::fs::read(a.gw_home().join("vault.gw")).unwrap();
-    assert!(!raw.windows(6).any(|w| w == b"pk_abc"));
 
-    // Move to another machine: the file alone is not enough.
-    std::fs::write(a.gw_home().join("skills/mine.md"), "# Mine\n").unwrap();
+    // Move to another machine: one file, nothing to type.
+    std::fs::write(
+        a.gw_home().join("skills/mine.md"),
+        "# Mine
+",
+    )
+    .unwrap();
     let bundle = a.dir.path().join("gw.tar");
-    ok(a.gw(&["vault", "export", bundle.to_str().unwrap()]));
-    let mut b = Machine::new();
-    ok(b.gw(&["vault", "import", bundle.to_str().unwrap()]));
-    b.human = "nobody".into();
-    assert!(err(b.gw(&["secret", "list"])).contains("recovery code"));
-    b.code = Some("GW-0000-0000-0000-0000-0000-0000-0000-0000".into());
-    assert!(err(b.gw(&["secret", "list"])).contains("wrong recovery code"));
-    b.code = Some(code.to_lowercase().replace('-', " "));
-    ok(b.gw(&["vault", "unlock"]));
-    b.code = None;
-    b.human = "yes".into();
+    ok(a.gw(&["export", bundle.to_str().unwrap()]));
+    let b = Machine::new();
+    ok(b.gw(&["import", bundle.to_str().unwrap()]));
     assert_eq!(ok(b.gw(&["secret", "get", "one"])), "pk_abc");
     assert_eq!(
         std::fs::read_to_string(b.gw_home().join("skills/mine.md")).unwrap(),
-        "# Mine\n"
+        "# Mine
+"
     );
-    assert!(err(b.gw(&["vault", "import", bundle.to_str().unwrap()])).contains("--force"));
-    ok(b.gw(&["vault", "import", "--force", bundle.to_str().unwrap()]));
-
-    // Forgot the code? Any machine that still works makes a new one.
-    let seen = a.dir.path().join("new");
-    a.human = format!("code:{}", seen.display());
-    ok(a.gw(&["vault", "recovery"]));
-    a.human = "yes".into();
-    ok(a.gw(&["vault", "lock"]));
-    a.code = Some(code);
-    assert!(err(a.gw(&["secret", "list"])).contains("wrong recovery code"));
-    a.code = Some(std::fs::read_to_string(seen).unwrap());
-    assert_eq!(ok(a.gw(&["secret", "get", "one"])), "pk_abc");
+    assert!(err(b.gw(&["import", bundle.to_str().unwrap()])).contains("--force"));
+    ok(b.gw(&["import", "--force", bundle.to_str().unwrap()]));
 }
 
 #[test]
@@ -172,18 +155,27 @@ fn import_rejects_unexpected_entries() {
     h.set_cksum();
     t.append_data(&mut h, "bin/evil.sh", &data[..]).unwrap();
     t.finish().unwrap();
-    assert!(err(m.gw(&["vault", "import", bundle.to_str().unwrap()])).contains("unexpected entry"));
-    assert!(!m.gw_home().join("vault.gw").exists());
+    assert!(err(m.gw(&["import", bundle.to_str().unwrap()])).contains("unexpected entry"));
+    assert!(!m.gw_home().join("secrets.json").exists());
 }
 
 #[test]
 fn agents_and_apps() {
-    let mut m = Machine::new();
+    let m = Machine::new();
     let has = |p: &str| m.home().join(p).exists();
     std::fs::create_dir_all(m.home().join(".gemini/config")).unwrap();
     std::fs::create_dir_all(m.home().join(".codex")).unwrap();
     std::fs::write(m.home().join(".codex/config.toml"), "model = \"x\"\n").unwrap();
+    std::fs::create_dir_all(m.home().join(".hermes")).unwrap();
+    std::fs::write(m.home().join(".hermes/config.yaml"), "model: x\n").unwrap();
     let out = ok(m.gw(&["agents"]));
+    assert!(out.contains("Hermes Agent connected"), "{out}");
+    let hermes = std::fs::read_to_string(m.home().join(".hermes/config.yaml")).unwrap();
+    assert!(
+        hermes.contains("mcp_servers:\n  gw:") && hermes.contains("[\"stdio\"]"),
+        "{hermes}"
+    );
+    assert!(m.home().join(".hermes/skills/gw/SKILL.md").exists());
     assert!(
         out.contains("Antigravity  connected") && out.contains("Codex        connected"),
         "{out}"
@@ -202,6 +194,10 @@ fn agents_and_apps() {
         );
     }
     ok(m.gw(&["agents", "--remove"]));
+    assert_eq!(
+        std::fs::read_to_string(m.home().join(".hermes/config.yaml")).unwrap(),
+        "model: x\n"
+    );
     assert!(!has(".agents/skills/gw"));
     assert_eq!(
         std::fs::read_to_string(m.home().join(".codex/config.toml")).unwrap(),
@@ -234,6 +230,50 @@ fn agents_and_apps() {
     ok(m.gw(&["remove", "gmail-work"]));
     let config = std::fs::read_to_string(m.gw_home().join("config.toml")).unwrap();
     assert!(!config.contains("gmail-work") && config.contains("calendar-work"));
+
+    // One that never connects isn't left half-added.
+    err(m.gw(&["add", "broken", "--", "/usr/bin/false"]));
+    let config = std::fs::read_to_string(m.gw_home().join("config.toml")).unwrap();
+    assert!(!config.contains("broken"), "{config}");
+}
+
+#[test]
+fn skills_from_elsewhere() {
+    let mut m = Machine::new();
+    m.setup();
+    let repo = m.dir.path().join("repo");
+    for (name, text) in [
+        ("one", "---\ndescription: The first\n---\nOne."),
+        ("notion-two", "Two."),
+    ] {
+        let dir = repo.join("skills").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), text).unwrap();
+    }
+    let repo = repo.to_str().unwrap();
+    let has = |m: &Machine, p: &str| m.gw_home().join("skills").join(p).exists();
+
+    // Not without the person.
+    m.human = "no".into();
+    let e = err(m.gw(&["skills", "add", repo, "one"]));
+    assert!(e.contains("did not approve") && !has(&m, "one"), "{e}");
+    m.human = "yes".into();
+    let out = ok(m.gw(&["skills", "add", repo]));
+    assert!(out.contains("one") && out.contains("notion-two") && !has(&m, "one"));
+    ok(m.gw(&["skills", "add", repo, "one"]));
+    ok(m.gw(&["skills", "add", repo, "notion-two", "--app", "notion"]));
+    assert!(has(&m, "one/SKILL.md") && has(&m, "notion/two/SKILL.md"));
+    assert!(err(m.gw(&["skills", "add", repo, "--all", "--app", "nosuch"])).contains("no app"));
+
+    let out = ok(m.gw(&["skills"]));
+    assert!(
+        out.contains("The first") && out.contains("notion/two"),
+        "{out}"
+    );
+    let out = ok(m.gw(&["skills", "update"]));
+    assert!(out.contains("one: up to date"), "{out}");
+    ok(m.gw(&["skills", "remove", "notion/two"]));
+    assert!(!has(&m, "notion"));
 }
 
 #[test]

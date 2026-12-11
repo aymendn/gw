@@ -1,7 +1,7 @@
 //! Locations of everything gw keeps on disk.
 //!
 //! Everything lives under one folder (`~/.gw` by default, or `$GW_HOME`), so moving
-//! to another machine means copying that folder (or a `gw vault export` bundle).
+//! to another machine means copying that folder (or a `gw export` bundle).
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -35,13 +35,18 @@ impl GwHome {
         &self.root
     }
 
-    /// The single encrypted file holding the vault key and all secrets.
+    /// Every secret and sign-in, in one owner-only JSON file.
     pub fn vault(&self) -> PathBuf {
+        self.root.join("secrets.json")
+    }
+
+    /// The encrypted vault of older versions, moved over once by [`crate::legacy`].
+    pub fn legacy_vault(&self) -> PathBuf {
         self.root.join("vault.gw")
     }
 
     pub fn vault_lock(&self) -> PathBuf {
-        self.root.join("vault.lock")
+        self.root.join("secrets.lock")
     }
 
     pub fn backups(&self) -> PathBuf {
@@ -106,11 +111,5 @@ impl GwHome {
                 .with_context(|| format!("restricting permissions on {}", dir.display()))?;
         }
         Ok(())
-    }
-
-    /// Stable id for this vault in the OS keychain, so several gw homes don't collide.
-    pub fn keychain_account(&self) -> String {
-        let path = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
-        format!("vault-key:{}", path.display())
     }
 }

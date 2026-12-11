@@ -2,20 +2,20 @@
 name = "gw"
 version = "0.1.0"
 edition = "2024"
-description = "All your apps for every AI agent: silent until asked, one encrypted vault"
+description = "All your apps for every AI agent: silent until asked, nothing sent without your OK"
 
 [dependencies]
-age = "0.13.0"
+age = "0.13.0" # only to move old encrypted vaults over (src/legacy.rs)
 anyhow = "1.0.105"
 async-trait = { version = "0.1.92", default-features = false }
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive"] }
 dirs = "7.0.0"
-getrandom = { version = "0.4", default-features = false }
 http = "1"
 keyring-core = "1.1.0"
 process-wrap = { version = "11", default-features = false, features = ["tokio1", "process-group"] }
 ratatui = "0.30.2"
+ratatui-textarea = "0.9.5"
 reqwest = { version = "0.13", default-features = false }
 rmcp = { version = "3.13", default-features = false, features = ["server", "client", "auth", "elicitation", "base64", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 rpassword = "7.5.5"

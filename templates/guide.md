@@ -7,8 +7,9 @@ MCP server). You set it up and run it for them; they only approve, sign in and p
 
 1. **Use gw only when the user mentions gw or the gateway.** Otherwise don't call it or
    bring it up.
-2. **Secrets never pass through you.** Don't ask for keys, passwords or the recovery code
-   in chat, don't read them, don't put them in commands or files. gw asks the user itself,
+2. **Secrets never pass through you.** Don't ask for keys or passwords in chat, don't read
+   them, don't put them in commands or files. Never open `~/.gw/secrets.json` or
+   `~/.gw/backups/`, and never change them. gw asks the user itself,
    in a window on their screen. If they paste one in chat anyway, tell them to replace it.
 3. **Approval windows are for the user.** Never click, script or bypass one, and don't edit
    `confirm`, `allow` or `deny` in the config unless the user asked for that exact change.
@@ -18,8 +19,7 @@ MCP server). You set it up and run it for them; they only approve, sign in and p
 
 ## Set up gw ("set up gw for me")
 
-1. Run `gw setup`. Tell the user first: a window will show a **recovery code**, to be kept
-   in their password manager. Nothing else is needed on this computer.
+1. Run `gw setup`.
 2. Ask which apps they want. `gw apps` lists the ones that work by name; `gw apps mail`
    searches.
 3. Add them one at a time (next section).
@@ -54,35 +54,57 @@ If a work account blocks this, its Google administrator has to allow it.
 
 ## Use the apps
 
-In order: `gw_skills`, then `gw_skill` for the app (the user's preferences), then
-`gw_search`, then `gw_call`. Each account is its own service, so say which one you used, and
-ask when it isn't clear which to use. If you don't have these tools, restart the agent; if
-that doesn't help, run `gw agents`.
+1. `gw_skills` lists the apps, whether each is ready, and skills for no app in particular.
+   An app marked NOT READY needs the command shown next to it before it can be used.
+2. `gw_skill` with an app's name opens it: the user's notes (follow them) and a list of
+   skills for that app. Read one with `gw_skill` when it fits the task, such as
+   `notion/meeting-prep`.
+3. `gw_search` finds tools, `gw_call` runs them.
 
-## Teach it ("remember how I like my email")
+Each account is its own app, so say which one you used, and ask when it isn't clear which
+to use. If you don't have these tools, restart the agent; if that doesn't help, run
+`gw agents`.
 
-A skill is `~/.gw/skills/<name>.md`: short instructions you read before using that app. Edit
-or create it, and point an app at it with `skill = "<name>"` in `~/.gw/config.toml`. Write
-what to do and what to avoid. Optional header, to help search:
+## Skills ("remember how I like my email", "find a skill for X")
+
+Files in `~/.gw/skills`; where one is says what it's for:
+
+| File | What it is |
+|---|---|
+| `gmail.md` | The user's notes on an app: how they like it used. Short. Given in full whenever the app is opened |
+| `gmail/newsletters.md` | A skill for that app. Agents first see only its name and description |
+| `weekly-review.md` | A skill for no app in particular |
+
+To remember a preference, add a line to the app's notes. Write a skill for anything longer:
+the header's description decides when it's read, so say what it does and when to use it.
 
 ```
 ---
-tags: mail, inbox
-aliases:
-  create_event: book a meeting
+description: Sums up unread newsletters. Use for "what's in my newsletters".
 ---
 ```
+
+Many app makers publish skills. `gw add` gets them by itself, and `gw skills` shows what
+there is.
+
+| Want | Run |
+|---|---|
+| A built-in app's skills | `gw skills add notion` |
+| Some from a GitHub repository | `gw skills add OWNER/REPO NAME --app notion` (without NAME it lists them; leave out `--app` for a general one) |
+| Newer versions | `gw skills update` (what the user edited stays) |
+
+Prefer the app's own maker. The user has to approve anything else: read it first, and say
+what it does.
 
 ## When something is wrong
 
 | Symptom | Do |
 |---|---|
 | "needs signing in" | `gw auth NAME` |
-| "vault is locked" | The user runs `gw vault unlock` in a terminal, with their recovery code |
-| Lost the recovery code | `gw vault recovery` makes a new one, on a computer where gw still works |
+| "needs you once" (old encrypted vault) | The user runs `gw status` in a terminal |
 | A tool isn't found | `gw index NAME`, then search again |
 | A local app won't start | Read `~/.gw/logs/NAME.log` |
-| New computer | Old: `gw vault export FILE`. New: `gw vault import FILE`, then the user runs `gw vault unlock` |
+| New computer | Old: `gw export FILE`. New: `gw import FILE`, then delete FILE |
 
 Settings are in `~/.gw/config.toml` and apply at once. Changing what an app runs or may do
 asks the user to approve it again.

@@ -1,5 +1,5 @@
 //! The whole path: `gw stdio` -> service -> a fake MCP server. Uses a temporary GW_HOME
-//! and no Keychain.
+//! and no real agents.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -11,8 +11,6 @@ use serde_json::{Value, json};
 fn gw(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_gw"));
     cmd.env("GW_HOME", home)
-        .env("GW_KEYSTORE", "file")
-        .env("XDG_CONFIG_HOME", home.join("keys"))
         .env("GW_TEST_HUMAN", "yes")
         .env("LEAK_ME", "caller-secret");
     cmd
@@ -58,11 +56,7 @@ impl Env {
         let env = Self { dir };
         let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_server.py");
         std::fs::create_dir_all(env.home().join("skills")).unwrap();
-        std::fs::write(
-            env.home().join("skills/fake.md"),
-            "---\ntags: pretend\n---\nBe nice.",
-        )
-        .unwrap();
+        std::fs::write(env.home().join("skills/fake.md"), "Be nice.").unwrap();
         // The extra `sh` stands in for `npx`: the real server is a grandchild.
         let server = format!(
             "command = \"sh\"\nargs = [\"-c\", \"python3 '{}'; true\"]",
@@ -112,7 +106,7 @@ impl Env {
         assert!(wait_until(|| !self.home().join("gw.sock").exists()));
     }
     fn vault_file(&self) -> Vec<u8> {
-        std::fs::read(self.home().join("vault.gw")).unwrap_or_default()
+        std::fs::read(self.home().join("secrets.json")).unwrap_or_default()
     }
 }
 
@@ -230,11 +224,8 @@ fn lazy_start_search_and_stop() {
         listed.to_string().len()
     );
 
-    assert!(
-        c.tool("gw_skills", json!({}))
-            .unwrap()
-            .contains("- fake (fake)")
-    );
+    let skills = c.tool("gw_skills", json!({})).unwrap();
+    assert!(skills.contains("- fake [not checked yet"), "{skills}");
     assert_eq!(
         c.tool("gw_skill", json!({"name": "fake"})).unwrap(),
         "Be nice."
@@ -247,10 +238,8 @@ fn lazy_start_search_and_stop() {
     assert!(run(&env.home(), &["status"], "").contains("stopped"));
 
     // Indexing makes tools searchable, and leaves nothing running.
-    assert!(run(&env.home(), &["index"], "").contains("fake: 7 tools"));
-    let found = c
-        .tool("gw_search", json!({"query": "pretend info"}))
-        .unwrap();
+    assert!(run(&env.home(), &["index"], "").contains("fake: ready, 7 tools"));
+    let found = c.tool("gw_search", json!({"query": "fake info"})).unwrap();
     assert!(found.starts_with("fake.get_info: "), "{found}");
     let all = c.tool("gw_search", json!({"service": "fake"})).unwrap();
     assert!(
@@ -311,6 +300,72 @@ fn lazy_start_search_and_stop() {
             && audit.contains("\"ok\"")
             && audit.contains("\"client\":\"test\"")
     );
+}
+
+#[test]
+fn skills_come_with_the_app_they_are_for() {
+    let env = Env::new("confirm = \"deny\"\n[servers.fake]\n$SERVER\n");
+    let write = |name: &str, text: &str| {
+        let path = env.home().join("skills").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let plan = "---\nname: plan\ndescription: >\n  Make\n  plans.\n---\nPlan well.";
+    write("fake/plan/SKILL.md", plan);
+    write("fake/plan/more.md", "More.");
+    write("other/secret.md", "Not for anything here.");
+    write("brief.md", "---\ndescription: My day\n---\nBe brief.");
+    assert!(run(&env.home(), &["index"], "").contains("7 tools and 1 skill(s) of its own"));
+
+    // At first: only that the app and general skills exist.
+    let mut c = env.client();
+    let all = c.tool("gw_skills", json!({})).unwrap();
+    assert!(
+        all.contains("- fake [ready]\n") && all.contains("- brief: My day"),
+        "{all}"
+    );
+    assert!(
+        !all.contains("fake/plan") && !all.contains("tricks") && !all.contains("secret"),
+        "{all}"
+    );
+
+    // Opening the app: the notes, and what its skills are for.
+    let found = c.tool("gw_search", json!({"query": "info"})).unwrap();
+    assert!(found.contains("open with gw_skill: `fake`"), "{found}");
+    let app = c.tool("gw_skill", json!({"name": "fake"})).unwrap();
+    assert!(app.starts_with("Be nice."), "{app}");
+    assert!(app.contains("- fake/plan: Make plans.") && app.contains("- fake/tricks: Do tricks"));
+    assert!(!app.contains("Plan well"), "{app}");
+    let found = c.tool("gw_search", json!({"query": "info"})).unwrap();
+    assert!(!found.contains("open with"), "{found}");
+
+    // Reading them, and files that come with them.
+    let mut read = |name: &str| c.tool("gw_skill", json!({"name": name}));
+    let text = read("fake/plan").unwrap();
+    assert!(text.starts_with("Plan well.") && text.contains("fake/plan/more.md"));
+    assert_eq!(read("fake/plan/more.md").unwrap(), "More.");
+    assert!(read("brief").unwrap().contains("Be brief."));
+    let text = read("fake/tricks").unwrap();
+    assert!(text.contains("Roll over.") && text.contains("fake/tricks/more.md"));
+    assert_eq!(read("fake/tricks/more.md").unwrap(), "More tricks.");
+    assert!(read("fake/tricks/bad.md").unwrap_err().contains("digest"));
+    for nope in ["fake/nope", "../config", "fake/plan/../../../config.toml"] {
+        assert!(read(nope).is_err(), "{nope}");
+    }
+
+    // An agent that skips all that still gets the notes, once.
+    let mut c = env.client();
+    let parts = |r: &Value| r["content"].as_array().unwrap().len();
+    let mut call = || {
+        let args = json!({"name": "gw_call", "arguments": {"tool": "fake.get_info"}});
+        c.request("tools/call", args)
+    };
+    let first = call();
+    assert!(
+        parts(&first) == 2 && first.to_string().contains("Be nice."),
+        "{first}"
+    );
+    assert_eq!(parts(&call()), 1);
 }
 
 #[test]
@@ -462,11 +517,26 @@ fn browser_sign_in_to_a_remote_server() {
     run(&home, &["stop", "thing"], "");
     assert_eq!(c.call("thing.get_thing", json!({})).unwrap(), newest);
     assert!(!home.join("run/thing").exists(), "no token files on disk");
-    assert!(!env.vault_file().windows(7).any(|w| w == b"access-"));
+    let kept = |env: &Env| env.vault_file().windows(8).any(|w| w == b"access-2");
+    assert!(kept(&env), "the sign-in is kept in secrets.json");
 
     // Forgotten on removal.
     run(&home, &["remove", "thing"], "");
     assert!(c.call("thing.get_thing", json!({})).is_err());
+    assert!(!kept(&env));
     remote.kill().unwrap();
     remote.wait().unwrap();
+}
+
+#[test]
+fn apps_that_cannot_work_say_so() {
+    let env = Env::new("[servers.keyless]\ncommand = \"nope\"\nenv = { KEY = \"secret:nokey\" }\n");
+    let mut c = env.client();
+    let skills = c.tool("gw_skills", json!({})).unwrap();
+    assert!(
+        skills.contains("- keyless [NOT READY: missing nokey: run `gw auth keyless`]"),
+        "{skills}"
+    );
+    let found = c.tool("gw_search", json!({"query": "anything"})).unwrap();
+    assert!(found.contains("keyless is not ready"), "{found}");
 }

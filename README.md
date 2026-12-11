@@ -1,7 +1,7 @@
 # gw
 
-All your apps for every AI agent: **silent until asked, one encrypted vault, nothing sent or
-deleted without your OK.**
+All your apps for every AI agent: **silent until asked, nothing sent or deleted without your
+OK.**
 
 Connect Gmail, TickTick, Notion, GitHub or any MCP server once. Every AI agent on your
 computer can then use them, but only when you say so. Until then the agent sees five tiny
@@ -23,8 +23,8 @@ cargo install --path .
 gw setup
 ```
 
-That creates your vault and connects the AI agents it finds (Claude Code, Codex, OpenCode,
-Antigravity, Gemini CLI, Pi, Cursor). Restart your agent and tell it:
+That creates `~/.gw` and connects the AI agents it finds (Claude Code, Codex, OpenCode,
+Antigravity, Gemini CLI, Pi, Hermes Agent, OpenClaw, Cursor). Restart your agent and tell it:
 
 > **Set up gw for me.**
 
@@ -36,7 +36,7 @@ Ask your agent, use `gw tui`, or:
 
 ```sh
 gw apps                          # what can be added by name; `gw apps mail` searches
-gw add ticktick                  # opens your browser to sign in. Done.
+gw add ticktick                  # shows a sign-in link: Enter opens it, c copies it
 gw add gmail --account work      # a second account
 gw add mytool https://example.com/mcp           # any remote MCP server
 gw add other -- npx -y some-mcp-server@1.2.3    # any local one
@@ -54,31 +54,49 @@ Why not just a "Sign in with Google" button? An app that has one must pass Googl
 and all of its users share one small daily allowance for AI agents. With your own key you get
 your own allowance, and your mail goes through nobody else.
 
-## Your vault
+## Skills
 
-Keys and sign-ins live in one encrypted file, `~/.gw/vault.gw`. Your computer opens it by
-itself: the key is kept in the macOS Keychain or the Linux system keyring (or, on a server
-without one, a file only you can read).
-
-`gw setup` shows you a **recovery code**. Put it in your password manager. You need it only on
-a new computer, or if this one loses its keychain.
+A skill teaches agents to do something well. They're text files in `~/.gw/skills`:
 
 | | |
 |---|---|
-| Lost the code? | `gw vault recovery` makes a new one, on any computer where gw works |
-| Lost the computer? | Your backup of `~/.gw` and the code |
-| Lost both? | Nothing is gone for good: sign in to your apps again |
-| New computer? | `gw vault export FILE` there, `gw vault import FILE` and `gw vault unlock` here |
-| Rather pick a passphrase? | `gw vault passwd` |
+| `gmail.md` | your notes on an app: how you like it used |
+| `notion/meeting-prep` | a skill for an app |
+| `daily-brief.md` | a skill for anything |
+
+Many app makers publish good ones. `gw add` gets them for you, and some apps bring their own.
+Agents see none of it until they open an app; then they get your notes and one line per skill,
+and read a skill only when it fits.
+
+```sh
+gw skills                              # what's there, and what could be added
+gw skills add notion                   # an app's skills, from its maker
+gw skills add owner/repo name          # any from GitHub, after your OK
+gw skills update                       # newer versions; your edits stay
+```
+
+Edit them in `gw tui`: pick one on the left, click into the text on the right and type. It's a
+plain text box, and saves by itself.
+
+## Your secrets
+
+Keys and sign-ins live in `~/.gw/secrets.json`, a plain file only your user can read (like
+`~/.aws/credentials` or `~/.ssh`). Nothing to type, no code to keep. The last five versions
+are kept in `~/.gw/backups`.
+
+New computer? `gw export FILE` here, `gw import FILE` there, then delete `FILE`. Lost it all?
+Nothing is gone for good: sign in to your apps again.
 
 ## Safety
 
 - **You approve what matters.** Only clearly read-only tools run freely. Sending, changing
   and deleting open a window on your screen, which the AI can't answer.
-- **The AI can't loosen the rules.** What an app runs, receives and may do is remembered in
-  the vault. If its settings change, even by hand, you're asked again.
-- **Secrets stay out of chats.** gw asks you for keys itself. Showing a stored one to a
-  program needs your approval too.
+- **Changes are noticed.** What an app runs, receives and may do is remembered. If its
+  settings change, you're asked again.
+- **Secrets stay out of chats.** gw asks you for keys itself. Showing a stored one through
+  gw needs your approval too, and agents are told never to open the secrets file.
+- **Skills are text.** Programs in them are left out, and any that aren't from an app's own
+  maker need your approval.
 - **Apps can't see each other.** Each local one gets its own home folder and none of your
   environment.
 - **Nothing on the network.** Agents reach gw through a socket only your user can open. The
@@ -87,24 +105,28 @@ a new computer, or if this one loses its keychain.
 
 What it doesn't do:
 
-- Protect you from malware. A hostile program running as you can do what you can.
+- Protect you from malware, or from an agent you let run any shell command. Anything
+  running as you can read `~/.gw/secrets.json`, as it can `~/.aws/credentials` or
+  `~/.ssh`. `gw agents` adds deny rules so Claude Code won't read the secrets, backups
+  or `run/` (its file tools and plain `cat`; a script it runs still could). Other agents
+  have no such setting; they are only asked not to.
 - Sandbox local MCP servers. They are ordinary programs; add ones you trust, pin versions.
-  While one runs, its own token files are plain text in `~/.gw/run`. Remote apps (nearly all
-  of the built-in ones) have none.
+  While one runs, its own token files are in `~/.gw/run`.
 
 ## Reference
 
 | | |
 |---|---|
-| `gw status` | what's set up, what's running, what needs attention |
+| `gw status` | what's set up, what's running, what needs attention (including sign-ins about to expire) |
 | `gw tui` | everything on one screen |
 | `gw auth APP` | sign in again |
+| `gw skills [add/update/remove]` | skills |
 | `gw secret set/get/list/rm` | API keys. `set` asks you; or use `--file` / `--stdin` |
 | `gw index [APP]` | refresh the searchable tool list |
 | `gw stop [APP]` | stop one app, or the whole service |
 | `gw agents [--remove]` | connect or disconnect your AI agents |
 | `gw guide` | what the agents read |
-| `gw vault status/lock/unlock` | the vault |
+| `gw export FILE` / `gw import FILE` | move everything to another computer |
 
 ### `~/.gw/config.toml`
 
@@ -126,7 +148,6 @@ oauth = { client = "secret:app" }     # for services that need your own app key
 # files = { ".some/keys.json" = "secret:some_json" }
 # auth = { command = "npx", args = ["some-mcp", "login"] }   # its own sign-in
 
-skill = "name"                        # ~/.gw/skills/name.md
 allow = ["get_*"]                     # runs without asking
 confirm = ["export_*"]                # always asks
 deny = ["*delete*"]                   # never runs
@@ -134,11 +155,6 @@ start_timeout_secs = 90
 call_timeout_secs = 180
 enabled = true
 ```
-
-### Skills
-
-`~/.gw/skills/<name>.md` tells agents how you like an app used. They read it only when using
-that app, and don't know it exists until then.
 
 ### Platforms
 
@@ -148,9 +164,8 @@ supports that (MCP elicitation), and are refused otherwise. Windows is not suppo
 ### Under the hood
 
 One Rust binary, about 9 MB of memory while in use, nothing otherwise. The first agent to
-connect starts a small service shared by all of them; it exits after 15 idle minutes. Vault:
-[age](https://age-encryption.org), post-quantum. Environment variables: `GW_HOME`,
-`GW_PASSPHRASE` (the recovery code, for scripts), `GW_NEW_PASSPHRASE`, `GW_KEYSTORE=file|none`.
+connect starts a small service shared by all of them; it exits after 15 idle minutes.
+Environment variable: `GW_HOME`.
 
-`cargo test` needs Python 3 and `curl`, and never touches your real gw or keychain. The app
+`cargo test` needs Python 3 and `curl`, and never touches your real gw. The app
 list is `templates/apps.toml`.

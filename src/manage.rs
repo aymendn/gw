@@ -17,7 +17,7 @@ use crate::downstream::{self, NeedsSignIn, Stderr};
 use crate::home::GwHome;
 use crate::index::Index;
 use crate::vault::Vault;
-use crate::{agents, human, keystore, login, passphrase, sandbox, service, skills, trust};
+use crate::{agents, human, login, packs, sandbox, service, skills, trust};
 
 const GUIDE: &str = include_str!("../templates/guide.md");
 
@@ -30,7 +30,7 @@ pub fn runtime() -> Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
-/// Create the vault and connect the AI agents. Safe to run again.
+/// Create gw's folder and secrets file, and connect the AI agents. Safe to run again.
 pub fn setup(home: &GwHome, with_agents: bool) -> Result<()> {
     home.ensure()?;
     fs::create_dir_all(home.skills())?;
@@ -38,17 +38,18 @@ pub fn setup(home: &GwHome, with_agents: bool) -> Result<()> {
         config::edit(home, |_| Ok(()))?;
     }
     if Vault::exists(home) {
-        println!("Vault: already there.");
-        unlock(home)?;
+        Vault::open(home)?;
+        println!("Already set up.");
     } else {
-        let keys = keystore::default_store()?;
-        let code = passphrase::recovery_code()?;
-        let mut vault = Vault::init(home, keys.as_ref(), &code)?;
+        Vault::init(home)?;
         println!(
-            "Vault: created. This computer opens it by itself (key kept in: {}).",
-            keys.name()
+            "Secrets go in {} (only you can read it).",
+            home.vault().display()
         );
-        offer_code(&mut vault, &code)?;
+        let brief = home.skills().join("daily-brief.md");
+        if !brief.exists() {
+            fs::write(brief, catalog::DAILY_BRIEF)?;
+        }
     }
     if with_agents {
         agents::run(false)?;
@@ -57,68 +58,10 @@ pub fn setup(home: &GwHome, with_agents: bool) -> Result<()> {
     Ok(())
 }
 
-/// Show the recovery code to the person, and remember whether they kept it.
-fn offer_code(vault: &mut Vault, code: &age::secrecy::SecretString) -> Result<()> {
-    let saved = human::show_code(
-        "Your gw recovery code. Keep it in your password manager. You only need it on a new computer, or if this one loses its keychain.",
-        code.expose_secret(),
-    );
-    if saved {
-        vault.modify(|data| {
-            data.recovery_saved = true;
-            Ok(())
-        })?;
-        println!("Recovery code: saved.");
-    } else {
-        println!("Recovery code: NOT saved yet. Run `gw vault recovery` to get one.");
-    }
-    Ok(())
-}
-
-/// New recovery code and key. Works for anyone who has forgotten the old one, as long as
-/// this computer still opens the vault.
-pub fn new_recovery_code(home: &GwHome) -> Result<()> {
-    let mut vault = open_approved(
-        home,
-        "Replace your gw recovery code? The old one stops working.",
-    )?;
-    let code = passphrase::recovery_code()?;
-    vault.rekey(keystore::default_store()?.as_ref(), &code)?;
-    offer_code(&mut vault, &code)
-}
-
-pub fn change_passphrase(home: &GwHome) -> Result<()> {
-    let mut vault = open_approved(
-        home,
-        "Set your own gw passphrase? It replaces the recovery code.",
-    )?;
-    vault.rekey(
-        keystore::default_store()?.as_ref(),
-        &passphrase::choose_new()?,
-    )?;
-    vault.modify(|data| {
-        data.recovery_saved = true;
-        Ok(())
-    })?;
-    println!("Done. Your old recovery code or passphrase no longer works.");
-    Ok(())
-}
-
-fn open_approved(home: &GwHome, question: &str) -> Result<Vault> {
-    let keys = keystore::default_store()?;
-    let vault = Vault::open(home, keys.as_ref(), passphrase::existing)?;
-    ensure!(
-        human::approve(question) == human::Answer::Approved,
-        "not approved"
-    );
-    Ok(vault)
-}
-
-/// Ask for the recovery code now if needed, while there is a person around.
+/// The secrets, once gw is set up.
 fn unlock(home: &GwHome) -> Result<Vault> {
-    let keys = keystore::default_store()?;
     ensure!(Vault::exists(home), "gw isn't set up yet; run `gw setup`");
-    Vault::open(home, keys.as_ref(), passphrase::existing)
+    Vault::open(home)
 }
 
 pub fn list_apps(home: &GwHome, query: &str) -> Result<()> {
@@ -185,7 +128,7 @@ pub async fn add(home: &GwHome, args: Add) -> Result<()> {
         (names, []) if !names.iter().any(is_url) => None,
         _ => bail!("use `gw add NAME`, `gw add NAME URL`, or `gw add NAME -- COMMAND`"),
     };
-    let mut adding: Vec<(String, toml::Table, Option<catalog::App>)> = Vec::new();
+    let mut adding: Vec<(String, toml::Table, Option<&catalog::App>)> = Vec::new();
     match custom {
         Some((name, mut table)) => {
             if let Some(secret) = &args.bearer {
@@ -224,17 +167,41 @@ pub async fn add(home: &GwHome, args: Add) -> Result<()> {
     }
     for (id, table, app) in adding {
         let known = existing.servers.get(&id).is_some_and(Server::is_enabled);
-        if !known {
-            config::set_server(home, &id, &table)?;
-        }
-        if let Some(skill) = app.as_ref().and_then(|a| a.skill.as_deref()) {
-            write_skill(home, skill)?;
-        }
+        let name = catalog::of(&id).filter(|_| app.is_some()).map(|a| a.name);
         if args.no_connect {
+            if !known {
+                config::set_server(home, &id, &table)?;
+            }
+            if let Some(name) = name {
+                write_notes(home, name)?;
+            }
             println!("{id}: added. Connect it with `gw auth {id}`.");
             continue;
         }
-        connect(home, &id, app.as_ref(), account, !known, false).await?;
+        // A new app goes into config.toml only once it works, so giving up halfway
+        // (a closed dialog, Ctrl-C, a failed sign-in) leaves nothing half-added behind.
+        let config = match known {
+            true => Config::load(home)?,
+            false => config::with_server(home, &id, &table)?,
+        };
+        if let Err(e) = connect(home, &config, &id, app, account, false).await {
+            if !known {
+                forget(home, &id)?;
+            }
+            return Err(e);
+        }
+        if !known {
+            config::set_server(home, &id, &table)?;
+        }
+        if let Some(name) = name {
+            write_notes(home, name)?;
+        }
+        if let Some(name) = name
+            && app.is_some_and(|a| a.skills.is_some())
+            && let Err(e) = packs::add_for_app(home, name, None).await
+        {
+            println!("{id}: no skills yet ({e:#}). Later: `gw skills add {name}`.");
+        }
     }
     Ok(())
 }
@@ -265,13 +232,13 @@ fn name_from(url: &str) -> Result<String> {
     Ok(name.to_owned())
 }
 
-fn write_skill(home: &GwHome, name: &str) -> Result<()> {
-    let path = home.skills().join(format!("{name}.md"));
-    if let Some(body) = catalog::skill(name)
-        && !path.exists()
+/// Starter notes on an app, unless there are some.
+fn write_notes(home: &GwHome, name: &str) -> Result<()> {
+    if let Some(body) = catalog::notes(name)
+        && skills::find(home, name).is_none()
     {
         fs::create_dir_all(home.skills())?;
-        fs::write(path, body)?;
+        fs::write(home.skills().join(format!("{name}.md")), body)?;
     }
     Ok(())
 }
@@ -280,22 +247,15 @@ fn write_skill(home: &GwHome, name: &str) -> Result<()> {
 /// in dialogs and the browser, so an agent can run this for them.
 async fn connect(
     home: &GwHome,
+    config: &Config,
     id: &str,
     app: Option<&catalog::App>,
     account: Option<&str>,
-    just_added: bool,
     sign_in_again: bool,
 ) -> Result<()> {
-    let config = Config::load(home)?;
     let server = config.server(id)?;
     let mut vault = unlock(home)?;
-    if let Err(e) = trust::check(&config, id, server, &mut vault) {
-        // Declined: leave no trace of it.
-        if just_added {
-            config::remove_server(home, id)?;
-        }
-        return Err(e);
-    }
+    trust::check(config, id, server, &mut vault)?;
     for name in server.secret_names() {
         if vault.data.secrets.contains_key(name) {
             continue;
@@ -323,15 +283,23 @@ async fn connect(
     if server.uses_browser() && (must || sign_in_again) {
         sign_in(home, id, server, &vault).await?;
     }
-    let mut result = downstream::start(home, &config, id, server, Stderr::Log).await;
+    let mut result = downstream::start(home, config, id, server, Stderr::Log).await;
     if server.uses_browser() && result.as_ref().is_err_and(|e| e.is::<NeedsSignIn>()) {
         sign_in(home, id, server, &vault).await?;
-        result = downstream::start(home, &config, id, server, Stderr::Log).await;
+        result = downstream::start(home, config, id, server, Stderr::Log).await;
     }
     let running = result?;
-    println!("{id}: ready, {} tools.", running.tools.len());
+    println!("{id}: {}", ready(&running));
     downstream::stop(running).await;
     Ok(())
+}
+
+fn ready(running: &downstream::Running) -> String {
+    let skills = match running.skills {
+        0 => String::new(),
+        n => format!(" and {n} skill(s) of its own"),
+    };
+    format!("ready, {} tools{skills}.", running.tools.len())
 }
 
 async fn sign_in(home: &GwHome, id: &str, server: &Server, vault: &Vault) -> Result<()> {
@@ -348,25 +316,28 @@ async fn sign_in(home: &GwHome, id: &str, server: &Server, vault: &Vault) -> Res
 /// Walk the person through Google's one-page setup and pick up the file it downloads.
 async fn google_client(id: &str) -> Result<String> {
     println!(
-        "{id}: Google needs a one-time step for each account. In the page that just opened:
+        "{id}: Google needs a one-time step for each account. On the page below:
   1. Check the account at the top right is the one to connect.
   2. Choose \"Create a new project\", agree, and continue until you see \"Download JSON\".
   3. Download it. gw picks the file up by itself.
-If no page opened: {GOOGLE_SETUP}"
+"
     );
     let since = SystemTime::now() - Duration::from_secs(5);
-    human::open_browser(GOOGLE_SETUP);
     let folder = dirs::download_dir().context("no Downloads folder")?;
-    for _ in 0..600 {
-        if let Some((path, text)) = downloaded_client(&folder, since) {
-            println!("Got it. You can delete {}.", path.display());
-            return Ok(text);
+    let (path, text) = human::with_link("Google's setup page", GOOGLE_SETUP, async {
+        for _ in 0..600 {
+            if let Some(found) = downloaded_client(&folder, since) {
+                return Ok(found);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    bail!(
-        "no file arrived within 10 minutes. With the downloaded file: `gw secret set google_client --file FILE`, then `gw auth {id}`"
-    )
+        bail!(
+            "no file arrived within 10 minutes. With the downloaded file: `gw secret set google_client --file FILE`, then `gw auth {id}`"
+        )
+    })
+    .await?;
+    println!("Got it. You can delete {}.", path.display());
+    Ok(text)
 }
 
 fn downloaded_client(folder: &PathBuf, since: SystemTime) -> Option<(PathBuf, String)> {
@@ -385,17 +356,21 @@ fn downloaded_client(folder: &PathBuf, since: SystemTime) -> Option<(PathBuf, St
 /// Forget a server: its config, tokens and sign-in. Named secrets stay.
 pub fn remove(home: &GwHome, id: &str) -> Result<()> {
     service::release(home, id)?;
-    let mut vault = unlock(home)?;
     let found = config::remove_server(home, id)?;
-    vault.modify(|data| {
+    forget(home, id)?;
+    ensure!(found, "no server named {id}");
+    println!("Removed {id}.");
+    Ok(())
+}
+
+/// Its tokens, sign-in and approval.
+fn forget(home: &GwHome, id: &str) -> Result<()> {
+    unlock(home)?.modify(|data| {
         data.files.remove(id);
         data.logins.remove(id);
         data.approved.remove(id);
         Ok(())
-    })?;
-    ensure!(found, "no server named {id}");
-    println!("Removed {id}.");
-    Ok(())
+    })
 }
 
 /// Start each server once and save its tool list.
@@ -417,7 +392,7 @@ pub async fn index(home: &GwHome, only: Option<&str>) -> Result<()> {
         service::release(home, id)?;
         match downstream::start(home, &config, id, config.server(id)?, Stderr::Log).await {
             Ok(running) => {
-                println!("{id}: {} tools", running.tools.len());
+                println!("{id}: {}", ready(&running));
                 downstream::stop(running).await;
             }
             Err(e) => {
@@ -476,12 +451,9 @@ pub async fn auth(home: &GwHome, id: &str) -> Result<()> {
         }
         _ => {
             // The app's own hints on where to find its keys, if it is a built-in one.
-            let all = catalog::all();
-            let (name, account) = match id.split_once('-') {
-                Some((name, account)) if !all.contains_key(id) => (name, Some(account)),
-                _ => (id, None),
-            };
-            connect(home, id, all.get(name), account, false, true).await
+            let found = catalog::of(id);
+            let account = found.and_then(|a| a.account);
+            connect(home, &config, id, found.map(|a| a.app), account, true).await
         }
     }
 }
@@ -528,7 +500,10 @@ pub struct ServerRow {
     pub running: bool,
     pub state: String,
     pub tools: Option<usize>,
-    pub skill: Option<String>,
+    /// Skills it has, notes included.
+    pub skills: usize,
+    /// Why it won't work right now, if gw knows.
+    pub problem: Option<String>,
 }
 
 pub struct Overview {
@@ -539,9 +514,10 @@ pub struct Overview {
 pub fn overview(home: &GwHome) -> Result<Overview> {
     let config = Config::load(home)?;
     let index = Index::load(home);
-    let skills = skills::names(home);
     let live = service::ask(home, json!({"cmd": "status"}))?;
     let running = live.as_ref().map_or(&Value::Null, |v| &v["running"]);
+    let vault = Vault::open(home).ok();
+    let secrets = vault.as_ref().map(|v| &v.data.secrets);
     let service = match &live {
         Some(v) => format!("running (pid {}, {} client(s))", v["pid"], v["clients"]),
         None => "not running (starts when a client connects)".into(),
@@ -557,14 +533,19 @@ pub fn overview(home: &GwHome) -> Result<Overview> {
                 Some(st) if st["active_calls"].as_u64() > Some(0) => "busy".into(),
                 Some(st) => format!("idle {}s", st["idle_secs"]),
             };
-            let skill = s.skill.clone().unwrap_or_else(|| id.clone());
+            let has = skills::for_server(home, &config, &index, id);
             ServerRow {
                 id: id.clone(),
                 enabled: s.is_enabled(),
                 running: status.is_some(),
                 state,
                 tools: index.servers.get(id).map(Vec::len),
-                skill: skills.contains(&skill).then_some(skill),
+                skills: has.notes.len() + has.skills.len() + has.offered.len(),
+                problem: s
+                    .is_enabled()
+                    .then(|| index.problem(id, s, secrets))
+                    .flatten()
+                    .filter(|_| status.is_none()),
             }
         })
         .collect();
@@ -576,18 +557,24 @@ pub fn notices(home: &GwHome) -> Vec<String> {
     if !Vault::exists(home) {
         return vec!["gw isn't set up yet. Run `gw setup`.".into()];
     }
-    let mut out = Vec::new();
-    match keystore::default_store() {
-        Ok(keys) => match Vault::open(home, keys.as_ref(), passphrase::without_prompt) {
-            Ok(vault) if !vault.data.recovery_saved => {
-                out.push("No recovery code saved yet. Run `gw vault recovery`.".into());
-            }
-            Ok(_) => {}
-            Err(e) => out.push(format!("{e:#}.")),
-        },
-        Err(e) => out.push(format!("Key storage: {e:#}.")),
-    }
-    out
+    let vault = match Vault::open(home) {
+        Ok(vault) => vault,
+        Err(e) => return vec![format!("{e:#}.")],
+    };
+    let config = Config::load(home).unwrap_or_default();
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    vault
+        .data
+        .logins
+        .iter()
+        .filter(|(id, _)| config.servers.get(*id).is_some_and(Server::is_enabled))
+        .filter_map(|(id, json)| {
+            let why = login::expiry_warning(json, now)?;
+            Some(format!("{id}: {why}. Run `gw auth {id}` to sign in again."))
+        })
+        .collect()
 }
 
 pub fn status(home: &GwHome) -> Result<()> {
@@ -600,7 +587,13 @@ pub fn status(home: &GwHome) -> Result<()> {
         let tools = s
             .tools
             .map_or("not indexed".into(), |n| format!("{n} tools"));
-        println!("  {:<20} {:<12} {}", s.id, s.state, tools);
+        match &s.problem {
+            Some(problem) => println!(
+                "  {:<20} {:<12} {tools:<14} NOT READY: {problem}",
+                s.id, s.state
+            ),
+            None => println!("  {:<20} {:<12} {tools}", s.id, s.state),
+        }
     }
     Ok(())
 }

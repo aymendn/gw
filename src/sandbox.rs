@@ -18,8 +18,8 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::{Config, Server, resolve, safe_relative, valid_id};
 use crate::home::GwHome;
+use crate::trust;
 use crate::vault::{Blob, Vault};
-use crate::{keystore, passphrase, trust};
 
 const MAX_FILE: u64 = 256 * 1024;
 const MAX_FILES: usize = 200;
@@ -60,8 +60,7 @@ pub fn open_vault(home: &GwHome) -> Result<Vault> {
     if !Vault::exists(home) {
         bail!("gw isn't set up yet; run `gw setup`");
     }
-    let keys = keystore::default_store()?;
-    Vault::open(home, keys.as_ref(), passphrase::without_prompt)
+    Vault::open(home)
 }
 
 /// Check it is approved, unlock its secrets and prepare its HOME folder. Blocking.

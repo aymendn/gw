@@ -1,5 +1,5 @@
-//! Everything that must come from the person, not from the AI agent: approvals, secret
-//! values, and showing the recovery code.
+//! Everything that must come from the person, not from the AI agent: approvals and secret
+//! values.
 //!
 //! On a desktop these are native dialogs, because an agent that runs `gw` controls its
 //! terminal but not the screen. Without a desktop, a real terminal is used. With neither,
@@ -8,7 +8,8 @@
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use age::secrecy::SecretString;
@@ -180,67 +181,6 @@ end run"#;
     (!value.is_empty()).then(|| SecretString::from(value))
 }
 
-/// Show something secret to the person only. Returns whether they said they saved it.
-pub fn show_code(message: &str, code: &str) -> bool {
-    if let Some(answer) = scripted() {
-        // Tests need to read it; release builds never get here.
-        if let Some(path) = answer.strip_prefix("code:") {
-            let _ = std::fs::write(path, code);
-        }
-        return true;
-    }
-    let _one = ASKING.lock().unwrap_or_else(|e| e.into_inner());
-    // Passed on stdin, since arguments are visible to other programs.
-    match ui() {
-        Ui::Mac => {
-            let quote = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-            let script = format!(
-                r#"try
-  activate
-end try
-beep
-set theCode to "{code}"
-repeat
-  set answer to display dialog "{message}" & return & return & theCode with title "gw" buttons {{"Later", "Copy", "I saved it"}} default button "Copy" cancel button "Later"
-  if button returned of answer is "Copy" then
-    set the clipboard to theCode
-  else
-    return "saved"
-  end if
-end repeat"#,
-                code = quote(code),
-                message = quote(message),
-            );
-            let out = run_for(
-                "/usr/bin/osascript",
-                &["-"],
-                Some(&script),
-                Duration::from_secs(600),
-            );
-            ok(out).is_some_and(|o| o.trim() == "saved")
-        }
-        Ui::Zenity => {
-            let args = [
-                "--text-info",
-                "--title=gw",
-                "--width=560",
-                "--height=240",
-                "--ok-label=I saved it",
-                "--cancel-label=Later",
-            ];
-            let text = format!("{message}\n\n{code}\n");
-            let out = run_for("zenity", &args, Some(&text), Duration::from_secs(600));
-            ok(out).is_some()
-        }
-        // kdialog can't take text on stdin, so use the terminal if there is one.
-        Ui::Kdialog | Ui::Terminal if std::io::stderr().is_terminal() => {
-            let shown = format!("\n{message}\n\n    {code}\n\nType saved once you have: ");
-            ask_terminal(&shown).is_some_and(|l| l.trim().eq_ignore_ascii_case("saved"))
-        }
-        _ => false,
-    }
-}
-
 /// Pick one of `options`. `None` if cancelled or nobody is there.
 pub fn choose(message: &str, options: &[String]) -> Option<usize> {
     if let Some(answer) = scripted() {
@@ -278,6 +218,85 @@ end run"#;
         _ => return None,
     };
     options.iter().position(|o| o == picked.trim())
+}
+
+/// Wait for `done` while the person uses a page: signing in, or a setup step.
+///
+/// In a terminal the link is shown and nothing opens by itself: Enter opens it in the
+/// browser, `c` copies it, Esc or Ctrl-C gives up. When an agent runs gw there is no
+/// terminal to press keys in, so the browser opens it straight away.
+pub async fn with_link<T>(
+    what: &str,
+    url: &str,
+    done: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if !interactive {
+        println!("{what}. It should open in your browser; if not, open:\n{url}");
+        open_browser(url);
+        return done.await;
+    }
+    println!("{what}:\n\n  {url}\n\nEnter: open in browser · c: copy link · Esc: cancel");
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tx, cancelled) = tokio::sync::oneshot::channel();
+    let keys = {
+        let (stop, url) = (stop.clone(), url.to_owned());
+        tokio::task::spawn_blocking(move || link_keys(&url, &stop, tx))
+    };
+    let result = tokio::select! {
+        r = done => r,
+        Ok(()) = cancelled => Err(anyhow::anyhow!("cancelled")),
+    };
+    stop.store(true, Ordering::SeqCst);
+    let _ = keys.await;
+    result
+}
+
+/// Reads keys until `stop`. Sends on `cancel` if the person gives up.
+fn link_keys(url: &str, stop: &AtomicBool, cancel: tokio::sync::oneshot::Sender<()>) {
+    use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use ratatui::crossterm::terminal;
+
+    // Raw mode, so single keys arrive without Enter and aren't echoed.
+    if terminal::enable_raw_mode().is_err() {
+        return;
+    }
+    let say = |text: &str| {
+        print!("{text}\r\n");
+        let _ = std::io::stdout().flush();
+    };
+    let mut cancel = Some(cancel);
+    while !stop.load(Ordering::SeqCst) {
+        if !event::poll(Duration::from_millis(100)).unwrap_or(false) {
+            continue;
+        }
+        let Ok(Event::Key(key)) = event::read() else {
+            continue;
+        };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('c' | 'd') if ctrl => break,
+            KeyCode::Esc => break,
+            KeyCode::Char('c' | 'C') => match crate::clipboard::copy(url) {
+                true => say("Copied."),
+                false => say("Couldn't reach the clipboard; select the link above instead."),
+            },
+            KeyCode::Enter => match open_browser(url) {
+                true => say("Opened in your browser. Waiting for you to finish..."),
+                false => say("Couldn't open a browser; press c to copy the link."),
+            },
+            _ => {}
+        }
+    }
+    let _ = terminal::disable_raw_mode();
+    if !stop.load(Ordering::SeqCst)
+        && let Some(cancel) = cancel.take()
+    {
+        let _ = cancel.send(());
+    }
 }
 
 /// Open a web page in the person's browser.

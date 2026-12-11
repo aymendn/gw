@@ -1,7 +1,7 @@
-//! `gw vault export/import`: one tar file with everything needed on another machine.
+//! `gw export/import`: one tar file with everything needed on another machine.
 //!
-//! Contains `vault.gw` (still encrypted: the bundle is only as readable as the
-//! passphrase), plus `config.toml` and `skills/` when present. Caches, backups and the
+//! Contains `secrets.json` (plain text, so the file is owner-only and should be deleted
+//! once moved), plus `config.toml` and `skills/` when present. Caches, backups and the
 //! lock file are left out.
 
 use std::fs::{self, OpenOptions};
@@ -14,15 +14,18 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::home::GwHome;
 use crate::vault;
 
-const VAULT: &str = "vault.gw";
+const VAULT: &str = "secrets.json";
 const CONFIG: &str = "config.toml";
 const SKILLS: &str = "skills";
 
 pub fn export(home: &GwHome, out: &Path) -> Result<Vec<String>> {
     ensure!(
+        home.vault().exists() || !vault::Vault::exists(home),
+        "run `gw status` once first, to update how gw stores secrets"
+    );
+    ensure!(
         vault::Vault::exists(home),
-        "no vault at {} (run `gw vault init`)",
-        home.vault().display()
+        "gw isn't set up yet; run `gw setup`"
     );
     let file = OpenOptions::new()
         .write(true)
@@ -52,8 +55,8 @@ pub fn export(home: &GwHome, out: &Path) -> Result<Vec<String>> {
 pub fn import(home: &GwHome, input: &Path, force: bool) -> Result<Vec<String>> {
     if vault::Vault::exists(home) && !force {
         bail!(
-            "a vault already exists at {}; pass --force to replace it (the current files are kept in backups/)",
-            home.vault().display()
+            "gw is already set up in {}; pass --force to replace it (the current files are kept in backups/)",
+            home.root().display()
         );
     }
     home.ensure()?;
@@ -62,7 +65,7 @@ pub fn import(home: &GwHome, input: &Path, force: bool) -> Result<Vec<String>> {
     let _ = fs::remove_dir_all(&staging);
     fs::create_dir(&staging)?;
     let result = unpack_checked(input, &staging).and_then(|names| {
-        let bytes = fs::read(staging.join(VAULT)).context("bundle has no vault.gw")?;
+        let bytes = fs::read(staging.join(VAULT)).context("bundle has no secrets.json")?;
         vault::check_format(&bytes)?;
         if force {
             move_aside(home)?;

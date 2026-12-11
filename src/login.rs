@@ -21,7 +21,6 @@ use crate::config::Server;
 use crate::home::GwHome;
 use crate::human;
 use crate::vault::Vault;
-use crate::{keystore, passphrase};
 
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -91,8 +90,7 @@ impl CredentialStore for VaultLogin {
         let json = serde_json::to_string(&*login).map_err(store_error)?;
         let (home, id) = (self.home.clone(), self.id.clone());
         tokio::task::spawn_blocking(move || -> Result<()> {
-            let keys = keystore::default_store()?;
-            let mut vault = Vault::open(&home, keys.as_ref(), passphrase::without_prompt)?;
+            let mut vault = Vault::open(&home)?;
             vault.modify(|data| {
                 data.logins.insert(id, json);
                 Ok(())
@@ -201,18 +199,19 @@ pub async fn sign_in(home: &GwHome, id: &str, server: &Server, app: Option<App>)
             .append_pair("access_type", "offline")
             .append_pair("prompt", "select_account consent");
     }
-    println!("Sign in to {id} in the browser window that just opened. If none did, open:\n{page}");
-    human::open_browser(page.as_str());
-
-    let callback = wait_for_callback(listener, listener6);
-    let Ok(callback) = tokio::time::timeout(SIGN_IN_TIMEOUT, callback).await else {
-        bail!("nobody signed in within 5 minutes; run `gw auth {id}` to try again");
-    };
+    let callback = human::with_link(&format!("Sign in to {id}"), page.as_str(), async {
+        let callback = wait_for_callback(listener, listener6);
+        match tokio::time::timeout(SIGN_IN_TIMEOUT, callback).await {
+            Ok(callback) => callback,
+            Err(_) => bail!("nobody signed in within 5 minutes; run `gw auth {id}` to try again"),
+        }
+    })
+    .await?;
     let Callback {
         code,
         state,
         issuer,
-    } = callback?;
+    } = callback;
     manager
         .exchange_code_for_token_with_issuer(&code, &state, issuer.as_deref())
         .await
@@ -290,6 +289,43 @@ async fn handle(stream: TcpStream) -> Result<Option<Result<Callback>>> {
     Ok(result)
 }
 
+/// Warn this long before a sign-in stops working.
+const WARN_BEFORE_SECS: u64 = 3 * 24 * 3600;
+
+/// Why a stored sign-in has stopped working, or is about to: `None` while it's fine.
+///
+/// Access tokens that can be refreshed are fine however short-lived they are. What ends a
+/// sign-in is a refresh token with a lifetime the service announced
+/// (`refresh_token_expires_in`, as Google sends for time-limited access), or an access
+/// token that can't be refreshed at all.
+pub fn expiry_warning(login_json: &str, now: u64) -> Option<String> {
+    let login: serde_json::Value = serde_json::from_str(login_json).ok()?;
+    let creds = &login["credentials"];
+    let Some(tokens) = creds.get("token_response").filter(|t| t.is_object()) else {
+        return Some("not signed in".into());
+    };
+    let received = creds["token_received_at"].as_u64()?;
+    let lifetime = match tokens.get("refresh_token") {
+        Some(r) if !r.is_null() => tokens["refresh_token_expires_in"].as_u64()?,
+        _ => tokens["expires_in"].as_u64()?,
+    };
+    let left = (received + lifetime).saturating_sub(now);
+    match left {
+        0 => Some("sign-in expired".into()),
+        s if s < WARN_BEFORE_SECS => Some(format!("sign-in expires in {}", human_span(s))),
+        _ => None,
+    }
+}
+
+fn human_span(secs: u64) -> String {
+    let plural = |n: u64, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
+    match secs {
+        s if s >= 2 * 86_400 => plural(s / 86_400, "day"),
+        s if s >= 3_600 => plural(s / 3_600, "hour"),
+        s => plural((s / 60).max(1), "minute"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,5 +342,44 @@ mod tests {
         assert_eq!(App::parse("abc").unwrap(), app("abc", None));
         assert!(App::parse("{\"x\":1}").is_err());
         assert!(App::parse("").is_err());
+    }
+
+    #[test]
+    fn warns_before_a_sign_in_ends() {
+        let day = 86_400;
+        let login = |tokens: serde_json::Value| {
+            serde_json::json!({"client_id": "c", "credentials": {
+                "client_id": "c", "token_response": tokens, "token_received_at": 1000}})
+            .to_string()
+        };
+        let warn = |json: &str, now| expiry_warning(json, now);
+        // Refreshable with no announced end: fine, even long after the access token.
+        let forever = login(
+            serde_json::json!({"access_token": "a", "token_type": "bearer",
+            "expires_in": 3600, "refresh_token": "r"}),
+        );
+        assert_eq!(warn(&forever, 1000 + 30 * day), None);
+        // Google-style time-limited access: warned in the last three days.
+        let week = login(
+            serde_json::json!({"access_token": "a", "token_type": "bearer",
+            "expires_in": 3600, "refresh_token": "r", "refresh_token_expires_in": 7 * day}),
+        );
+        assert_eq!(warn(&week, 1000 + 3 * day), None);
+        assert_eq!(
+            warn(&week, 1000 + 5 * day).unwrap(),
+            "sign-in expires in 2 days"
+        );
+        assert_eq!(warn(&week, 1000 + 7 * day).unwrap(), "sign-in expired");
+        // No refresh token: the access token is all there is.
+        let once = login(
+            serde_json::json!({"access_token": "a", "token_type": "bearer",
+            "expires_in": 3600}),
+        );
+        assert_eq!(
+            warn(&once, 1000 + 1800).unwrap(),
+            "sign-in expires in 30 minutes"
+        );
+        let none = serde_json::json!({"client_id": "c", "credentials": null}).to_string();
+        assert_eq!(warn(&none, 0).unwrap(), "not signed in");
     }
 }

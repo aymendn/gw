@@ -12,7 +12,9 @@ use anyhow::{Context, Result, bail};
 use process_wrap::tokio::{CommandWrap, ProcessGroup};
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, ElicitRequestParams,
-    ElicitResult, ElicitationAction, ErrorData, Implementation, JsonObject, ProtocolVersion, Tool,
+    ElicitResult, ElicitationAction, ErrorData, GetSkillRequestParams, Implementation, JsonObject,
+    PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ResourceContents,
+    SkillResources, Tool,
 };
 use rmcp::service::{ClientInitializeError, RequestContext, RunningService};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -21,12 +23,12 @@ use rmcp::{ClientHandler, ClientLifecycleMode, ClientServiceExt, RoleClient, ser
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::config::{Config, Server};
+use crate::config::{Config, Server, valid_id};
 use crate::home::GwHome;
 use crate::human::{self, Answer};
-use crate::index::Index;
+use crate::index::{Index, Offered};
 use crate::sandbox::{self, Launch, Sandbox};
-use crate::{login, trust};
+use crate::{login, skills, trust};
 
 const START_TIMEOUT: u64 = 90; // the first `npx`/`uvx` run downloads the server
 const CALL_TIMEOUT: u64 = 180;
@@ -53,6 +55,8 @@ pub struct Running {
     /// The settings it was started, and approved, with.
     fingerprint: String,
     pub tools: Vec<Tool>,
+    /// How many skills it offers itself.
+    pub skills: usize,
 }
 
 /// The server wants the person to sign in (again).
@@ -147,11 +151,32 @@ impl Manager {
             }
         }
         match result {
-            Ok(Err(e)) if e.is_authorization_required() => Err(NeedsSignIn(id.to_owned()).into()),
+            Ok(Err(e)) if e.is_authorization_required() => {
+                let e = NeedsSignIn(id.to_owned());
+                Index::set_problem(&self.home, id, &e.to_string());
+                Err(e.into())
+            }
             Ok(result) => result.with_context(|| format!("{id}.{tool} failed")),
             Err(_) => {
                 bail!("{id}.{tool} did not answer within {secs}s; it may still have taken effect")
             }
+        }
+    }
+
+    /// Read a skill the server itself offers, or (`file`) one of its other files. Returns
+    /// the text and the names of the other files.
+    pub async fn read_skill(
+        &self,
+        config: &Config,
+        id: &str,
+        uri: &str,
+        file: Option<&str>,
+    ) -> Result<(String, Vec<String>)> {
+        let (service, _, _in_use) = self.acquire(config, id).await?;
+        let reading = read_skill(&service, uri, file);
+        match tokio::time::timeout(Duration::from_secs(60), reading).await {
+            Ok(result) => result.with_context(|| format!("reading a skill from {id}")),
+            Err(_) => bail!("{id} did not answer"),
         }
     }
 
@@ -278,7 +303,7 @@ pub async fn start(
     .unwrap_or_else(|_| bail!("did not start within {secs}s"));
 
     let sandbox = launch.sandbox.take().map(|s| Arc::new(Mutex::new(s)));
-    let (service, tools) = match connected {
+    let (service, tools, skills) = match connected {
         Ok(ok) => ok,
         Err(e) => {
             finish(sandbox).await;
@@ -287,12 +312,15 @@ pub async fn start(
                 None => format!(" (see {})", home.logs().join(format!("{id}.log")).display()),
             };
             if e.is::<NeedsSignIn>() {
+                Index::set_problem(home, id, &e.to_string());
                 return Err(e);
             }
-            return Err(e.context(format!("could not start {id}{hint}")));
+            let e = e.context(format!("could not start {id}{hint}"));
+            Index::set_problem(home, id, &short(&format!("{e:#}")));
+            return Err(e);
         }
     };
-    if let Err(e) = Index::store(home, id, tools.clone()) {
+    if let Err(e) = Index::store(home, id, tools.clone(), skills.clone()) {
         eprintln!("gw: {e:#}");
     }
     Ok(Running {
@@ -300,7 +328,17 @@ pub async fn start(
         sandbox,
         fingerprint: trust::fingerprint(config, server),
         tools,
+        skills: skills.len(),
     })
+}
+
+/// One line, short enough to list next to an app.
+fn short(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("");
+    match line.char_indices().nth(200) {
+        Some((cut, _)) => format!("{}...", &line[..cut]),
+        None => line.to_owned(),
+    }
 }
 
 async fn connect(
@@ -310,7 +348,7 @@ async fn connect(
     server: &Server,
     launch: &Launch,
     stderr: Stderr,
-) -> Result<(Service, Vec<Tool>)> {
+) -> Result<(Service, Vec<Tool>, Vec<Offered>)> {
     let me = Me { id: id.to_owned() };
     let service = if let Some(url) = &server.url {
         let mut http = StreamableHttpClientTransportConfig::with_uri(url.as_str());
@@ -375,7 +413,78 @@ async fn connect(
         },
         false => Vec::new(),
     };
-    Ok((service, tools))
+    let skills = offered_skills(&service).await;
+    Ok((service, tools, skills))
+}
+
+/// Skills the server offers (the MCP skills extension). Nice to have, so never an error.
+async fn offered_skills(service: &Service) -> Vec<Offered> {
+    let offers = service
+        .peer_info()
+        .is_some_and(|info| info.capabilities.supports_skills());
+    let mut out = Vec::new();
+    let mut cursor = None;
+    for _ in 0..10 {
+        if !offers {
+            break;
+        }
+        let page = PaginatedRequestParams::default().with_cursor(cursor);
+        let listing = service.list_skills(Some(page));
+        let Ok(Ok(page)) = tokio::time::timeout(Duration::from_secs(15), listing).await else {
+            break;
+        };
+        let valid = page.skills.into_iter().filter(|s| s.validate().is_ok());
+        out.extend(valid.filter(|s| valid_id(s.name())).map(|s| Offered {
+            name: s.name().to_owned(),
+            description: skills::shorten(&s.frontmatter.description),
+            uri: s.uri,
+        }));
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    out
+}
+
+async fn read_skill(
+    service: &Service,
+    uri: &str,
+    file: Option<&str>,
+) -> Result<(String, Vec<String>)> {
+    let skill = service
+        .get_skill(GetSkillRequestParams::new(uri))
+        .await?
+        .skill;
+    skill.validate()?;
+    let root = skill.uri.trim_end_matches(skills::SKILL_MD);
+    let wanted = file.map_or(skill.uri.clone(), |f| format!("{root}{f}"));
+    let listed = match &skill.resources {
+        SkillResources::Files(files) => files.as_slice(),
+        _ => &[],
+    };
+    let entry = listed.iter().find(|f| f.uri == wanted);
+    if entry.is_none() && !listed.is_empty() {
+        bail!("it has no such file");
+    }
+    let params = ReadResourceRequestParams::new(wanted.clone());
+    let result = service.read_resource(params).await?;
+    let text = result.contents.into_iter().find_map(|c| match c {
+        ResourceContents::TextResourceContents { text, .. } => Some(text),
+        _ => None,
+    });
+    let text = text.context("it isn't text")?;
+    if let Some(entry) = entry {
+        entry.verify(text.as_bytes())?;
+    }
+    let others = listed
+        .iter()
+        .filter(|f| f.uri != skill.uri)
+        .filter_map(|f| f.uri.strip_prefix(root))
+        .filter(|f| skills::is_text(f))
+        .map(str::to_owned)
+        .collect();
+    Ok((text, others))
 }
 
 impl Running {

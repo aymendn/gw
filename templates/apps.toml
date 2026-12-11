@@ -1,4 +1,6 @@
 # Apps for `gw add <name>`. All run by the service itself unless `about` says community.
+# `skills`: what its maker publishes on GitHub that's useful here. Apps that deliver their
+# skills over MCP (Exa, Context7, Hugging Face...) need none.
 # `{_account}` becomes `_work` for `--account work`, so each account has its own secrets.
 
 # --- Google ---------------------------------------------------------------------------
@@ -7,7 +9,6 @@
 title = "Gmail"
 about = "Search, read, draft and send email"
 tags = "google mail inbox"
-skill = "gmail"
 secrets = { "google_client{_account}" = "google" }
 [gmail.server]
 url = "https://gmailmcp.googleapis.com/mcp/v1"
@@ -23,7 +24,6 @@ scopes = [
 title = "Google Calendar"
 about = "Events, free time and invitations"
 tags = "google meeting schedule agenda"
-skill = "calendar"
 secrets = { "google_client{_account}" = "google" }
 [calendar.server]
 url = "https://calendarmcp.googleapis.com/mcp/v1"
@@ -65,7 +65,6 @@ scopes = ["https://www.googleapis.com/auth/tasks"]
 title = "YouTube"
 about = "Search, transcripts and channels (community server)"
 tags = "google video"
-skill = "youtube"
 secrets = { "youtube_key{_account}" = "An API key: console.cloud.google.com > APIs & Services > enable YouTube Data API v3, then Credentials > Create > API key" }
 [youtube.server]
 command = "npx"
@@ -79,7 +78,6 @@ allow = ["list_comment_replies"]
 title = "TickTick"
 about = "To-dos, lists and habits"
 tags = "todo tasks reminders"
-skill = "ticktick"
 server = { url = "https://mcp.ticktick.com" }
 
 [todoist]
@@ -92,7 +90,6 @@ server = { url = "https://ai.todoist.net/mcp" }
 title = "ClickUp"
 about = "Boards, tasks and docs"
 tags = "project tasks tickets"
-skill = "clickup"
 server = { url = "https://mcp.clickup.com/mcp" }
 
 [linear]
@@ -105,12 +102,26 @@ server = { url = "https://mcp.linear.app/mcp" }
 title = "Atlassian"
 about = "Jira issues and Confluence pages"
 tags = "jira confluence tickets wiki"
+skills = { from = "atlassian/atlassian-mcp-server", names = [
+  "capture-tasks-from-meeting-notes",
+  "catch-up",
+  "generate-status-report",
+  "search-company-knowledge",
+  "spec-to-backlog",
+  "triage-issue",
+] }
 server = { url = "https://mcp.atlassian.com/v1/mcp" }
 
 [monday]
 title = "monday.com"
 about = "Boards and items"
 tags = "project tasks"
+skills = { from = "mondaycom/skills", names = [
+  "board-setup",
+  "docs-collaborator",
+  "project-status-report",
+  "task-management",
+] }
 server = { url = "https://mcp.monday.com/mcp" }
 
 # --- Notes, documents and meetings ----------------------------------------------------
@@ -119,12 +130,25 @@ server = { url = "https://mcp.monday.com/mcp" }
 title = "Notion"
 about = "Pages and databases"
 tags = "notes docs wiki"
+skills = { from = "makenotion/claude-code-notion-plugin", names = [
+  "database-designer",
+  "knowledge-capture",
+  "meeting-prep",
+  "plan-and-track-work",
+  "research-documentation",
+  "spec-to-implementation",
+  "weekly-project-digest",
+] }
 server = { url = "https://mcp.notion.com/mcp" }
 
 [airtable]
 title = "Airtable"
 about = "Bases and records"
 tags = "database spreadsheet"
+skills = { from = "Airtable/skills", names = [
+  "airtable-filters",
+  "airtable-overview",
+] }
 server = { url = "https://mcp.airtable.com/mcp" }
 
 [dropbox]
@@ -157,12 +181,25 @@ server = { url = "https://mcp.miro.com/" }
 title = "Canva"
 about = "Designs and templates"
 tags = "graphics"
+skills = { from = "canva-sdks/canva-skills", names = [
+  "canva-brand-check",
+  "canva-edit-design",
+  "canva-implement-feedback",
+  "canva-resize-for-social-media",
+] }
 server = { url = "https://mcp.canva.com/mcp" }
 
 [webflow]
 title = "Webflow"
 about = "Websites and content"
 tags = "cms"
+skills = { from = "webflow/webflow-skills", names = [
+  "bulk-cms-update",
+  "cms-collection-setup",
+  "link-checker",
+  "safe-publish",
+  "site-audit",
+] }
 server = { url = "https://mcp.webflow.com/mcp" }
 
 # --- Development ----------------------------------------------------------------------
@@ -180,6 +217,9 @@ bearer = "secret:github_token{_account}"
 title = "Sentry"
 about = "Errors and performance"
 tags = "bugs monitoring"
+skills = { from = "getsentry/sentry-for-ai", names = [
+  "sentry-debug-issue",
+] }
 server = { url = "https://mcp.sentry.dev/mcp" }
 
 [vercel]
@@ -192,12 +232,19 @@ server = { url = "https://mcp.vercel.com" }
 title = "Supabase"
 about = "Databases and projects"
 tags = "postgres sql"
+skills = { from = "supabase/agent-skills", names = [
+  "supabase",
+  "supabase-postgres-best-practices",
+] }
 server = { url = "https://mcp.supabase.com/mcp" }
 
 [neon]
 title = "Neon"
 about = "Postgres databases"
 tags = "sql"
+skills = { from = "neondatabase/agent-skills", names = [
+  "neon-postgres",
+] }
 server = { url = "https://mcp.neon.tech/mcp" }
 
 [cloudflare]
@@ -236,6 +283,10 @@ server = { url = "https://mcp.paypal.com/mcp" }
 title = "Intercom"
 about = "Customer conversations"
 tags = "support"
+skills = { from = "intercom/intercom-plugin", names = [
+  "customer-360",
+  "intercom-analysis",
+] }
 server = { url = "https://mcp.intercom.com/mcp" }
 
 [zapier]
@@ -250,7 +301,9 @@ server = { url = "https://mcp.zapier.com/api/mcp/mcp" }
 title = "Apify"
 about = "Web scraping (runs cost money)"
 tags = "crawl data"
-skill = "apify"
+skills = { from = "apify/agent-skills", names = [
+  "apify-ultimate-scraper",
+] }
 [apify.server]
 url = "https://mcp.apify.com"
 allow = ["get-actor-run", "fetch-actor-mcp-tool-list"]

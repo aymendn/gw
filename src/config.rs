@@ -279,6 +279,20 @@ pub fn set_server(home: &GwHome, id: &str, server: &toml::Table) -> Result<()> {
     })
 }
 
+/// The config as it would be with `[servers.<id>]` set, without writing it: a new app
+/// is only saved once it works.
+pub fn with_server(home: &GwHome, id: &str, server: &toml::Table) -> Result<Config> {
+    ensure!(
+        valid_id(id),
+        "name {id:?} may only use letters, digits, '-' and '_'"
+    );
+    let server: Server = server.clone().try_into().context("invalid settings")?;
+    server.validate()?;
+    let mut config = Config::load(home)?;
+    config.servers.insert(id.to_owned(), server);
+    Ok(config)
+}
+
 /// Returns whether it was there.
 pub fn remove_server(home: &GwHome, id: &str) -> Result<bool> {
     let mut found = false;

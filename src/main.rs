@@ -1,20 +1,22 @@
 //! gw: all your apps for every AI agent, behind one small gateway. Nothing loads until
-//! asked for, and every secret lives in one encrypted, portable vault.
+//! asked for, and every secret lives in one private file.
 
 mod agents;
 mod audit;
 mod bundle;
 mod catalog;
+mod clipboard;
 mod config;
 mod downstream;
+mod editor;
 mod gateway;
 mod home;
 mod human;
 mod index;
-mod keystore;
+mod legacy;
 mod login;
 mod manage;
-mod passphrase;
+mod packs;
 mod policy;
 mod sandbox;
 mod service;
@@ -32,7 +34,7 @@ use clap::{Parser, Subcommand};
 use zeroize::Zeroizing;
 
 use home::GwHome;
-use vault::{UnlockedWith, Vault};
+use vault::Vault;
 
 #[derive(Parser)]
 #[command(
@@ -47,7 +49,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Get started: create the vault and connect your AI agents
+    /// Get started: create gw's folder and connect your AI agents
     Setup {
         /// Don't touch any AI agent's settings
         #[arg(long)]
@@ -73,12 +75,23 @@ enum Command {
         #[arg(long)]
         remove: bool,
     },
+    /// List, add or update skills: instructions that teach agents to use your apps well
+    Skills {
+        #[command(subcommand)]
+        command: Option<SkillsCmd>,
+    },
     /// Manage API keys and other secrets
     #[command(subcommand)]
     Secret(SecretCmd),
-    /// Manage the encrypted vault
-    #[command(subcommand)]
-    Vault(VaultCmd),
+    /// Write your settings, skills and secrets to one file, to move to another computer
+    Export { file: PathBuf },
+    /// Restore a file made with `gw export`
+    Import {
+        file: PathBuf,
+        /// Replace what is here (current files are moved to backups/)
+        #[arg(long)]
+        force: bool,
+    },
     /// Refresh the searchable tool list of one app, or all
     Index { server: Option<String> },
     /// Stop one app, or the whole service
@@ -94,26 +107,13 @@ enum Command {
 }
 
 #[derive(Subcommand)]
-enum VaultCmd {
-    /// Get a new recovery code (the old one stops working)
-    Recovery,
-    /// Use a passphrase of your own instead of a recovery code
-    Passwd,
-    /// Open the vault with your recovery code, and keep it open on this computer
-    Unlock,
-    /// Make this computer ask for the recovery code again
-    Lock,
-    /// Show where the vault is and what it holds (never values)
-    Status,
-    /// Write everything to one file, to move to another computer (stays encrypted)
-    Export { file: PathBuf },
-    /// Restore a file made with `gw vault export`
-    Import {
-        file: PathBuf,
-        /// Replace an existing vault (current files are moved to backups/)
-        #[arg(long)]
-        force: bool,
-    },
+enum SkillsCmd {
+    /// Add an app's skills, or ones from a GitHub repository or folder
+    Add(packs::Add),
+    /// Get newer versions of what was downloaded (your own edits stay)
+    Update { name: Option<String> },
+    /// Delete a skill
+    Remove { name: String },
 }
 
 #[derive(Subcommand)]
@@ -156,8 +156,31 @@ fn run(cli: Cli) -> Result<()> {
         Command::Tui => tui::run(&home),
         Command::Guide => manage::guide(&home),
         Command::Agents { remove } => agents::run(remove),
+        Command::Skills { command } => match command {
+            None => packs::list(&home),
+            Some(SkillsCmd::Add(args)) => rt()?.block_on(packs::add(&home, args)),
+            Some(SkillsCmd::Update { name }) => {
+                rt()?.block_on(packs::update(&home, name.as_deref()))
+            }
+            Some(SkillsCmd::Remove { name }) => packs::remove(&home, &name),
+        },
         Command::Secret(cmd) => secret_cmd(&home, cmd),
-        Command::Vault(cmd) => vault_cmd(&home, cmd),
+        Command::Export { file } => {
+            let names = bundle::export(&home, &file)?;
+            println!("Wrote {} ({})", file.display(), names.join(", "));
+            println!("It holds your keys in plain text: delete it once it's moved.");
+            println!("On the other computer: `gw import FILE`.");
+            Ok(())
+        }
+        Command::Import { file, force } => {
+            let names = bundle::import(&home, &file, force)?;
+            println!(
+                "Imported {} file(s) into {}",
+                names.len(),
+                home.root().display()
+            );
+            Ok(())
+        }
         Command::Index { server } => rt()?.block_on(manage::index(&home, server.as_deref())),
         Command::Stop { server } => manage::stop(&home, server.as_deref()),
         Command::Stdio => service::stdio(&home),
@@ -167,63 +190,7 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 fn open(home: &GwHome) -> Result<Vault> {
-    let keys = keystore::default_store()?;
-    Vault::open(home, keys.as_ref(), passphrase::existing)
-}
-
-fn vault_cmd(home: &GwHome, cmd: VaultCmd) -> Result<()> {
-    let keys = keystore::default_store()?;
-    match cmd {
-        VaultCmd::Recovery => manage::new_recovery_code(home)?,
-        VaultCmd::Passwd => manage::change_passphrase(home)?,
-        VaultCmd::Unlock => match open(home)?.unlocked_with {
-            UnlockedWith::CachedKey => println!("Already open ({}).", keys.name()),
-            UnlockedWith::Passphrase => println!("Open; key kept in {}.", keys.name()),
-        },
-        VaultCmd::Lock => match vault::forget_cached_key(home, keys.as_ref())? {
-            true => println!("Locked: key removed from {}.", keys.name()),
-            false => println!("It was already locked."),
-        },
-        VaultCmd::Status => {
-            println!("folder:      {}", home.root().display());
-            if !Vault::exists(home) {
-                println!("vault:       none yet (run `gw setup`)");
-                return Ok(());
-            }
-            let cached = vault::has_cached_key(home, keys.as_ref())?;
-            let state = if cached { "open" } else { "locked" };
-            println!("vault:       {} ({state})", home.vault().display());
-            println!("key kept in: {}", keys.name());
-            println!("backups:     {}", vault::list_backups(home)?.len());
-            // Only when that needs no question.
-            if cached {
-                let v = Vault::open(home, keys.as_ref(), || bail!("locked"))?;
-                println!("secrets:     {}", v.data.secrets.len());
-                println!("sign-ins:    {}", v.data.logins.len() + v.data.files.len());
-                let saved = if v.data.recovery_saved {
-                    "saved"
-                } else {
-                    "NOT saved: run `gw vault recovery`"
-                };
-                println!("recovery:    {saved}");
-            }
-        }
-        VaultCmd::Export { file } => {
-            let names = bundle::export(home, &file)?;
-            println!("Wrote {} ({})", file.display(), names.join(", "));
-            println!("On the other computer: `gw vault import FILE`, then `gw vault unlock`.");
-        }
-        VaultCmd::Import { file, force } => {
-            let names = bundle::import(home, &file, force)?;
-            println!(
-                "Imported {} file(s) into {}",
-                names.len(),
-                home.root().display()
-            );
-            println!("Now run `gw vault unlock` with your recovery code.");
-        }
-    }
-    Ok(())
+    Vault::open(home)
 }
 
 fn valid_name(name: &str) -> Result<()> {
