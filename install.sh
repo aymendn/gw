@@ -9,6 +9,12 @@ if command -v gw >/dev/null 2>&1; then
   gw stop >/dev/null 2>&1 || true
 fi
 
+# The web page (`gw ui`) is built into the binary. Rebuild it when Node is around;
+# otherwise the copy in ui/dist is used.
+if command -v npm >/dev/null 2>&1; then
+  (cd ui && npm ci --silent && npm run build --silent)
+fi
+
 cargo install --path . --locked --force
 
 echo

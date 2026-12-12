@@ -1,6 +1,7 @@
 //! gw: all your apps for every AI agent, behind one small gateway. Nothing loads until
 //! asked for, and every secret lives in one private file.
 
+mod accounts;
 mod agents;
 mod audit;
 mod bundle;
@@ -24,6 +25,7 @@ mod skills;
 mod trust;
 mod tui;
 mod vault;
+mod web;
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
@@ -67,6 +69,15 @@ enum Command {
     Status,
     /// Open the terminal UI
     Tui,
+    /// Open gw in your browser
+    Ui {
+        /// Port to use (default: any free one)
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Print the link instead of opening the browser
+        #[arg(long)]
+        no_open: bool,
+    },
     /// Instructions for AI agents
     Guide,
     /// Connect gw to every AI agent on this machine
@@ -154,6 +165,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Auth { server } => rt()?.block_on(manage::auth(&home, &server)),
         Command::Status => manage::status(&home),
         Command::Tui => tui::run(&home),
+        Command::Ui { port, no_open } => rt()?.block_on(web::run(&home, port, !no_open)),
         Command::Guide => manage::guide(&home),
         Command::Agents { remove } => agents::run(remove),
         Command::Skills { command } => match command {
