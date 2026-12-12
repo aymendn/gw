@@ -11,8 +11,9 @@ one, then delete `FILE`.
 
 ## How gw keeps things safe
 
-- **Native write approvals.** Read-only tools run freely; sending, modifying, or deleting opens
-  a system dialog on your screen that the agent cannot click or bypass.
+- **Read-only by default.** Tools that send, modify, or delete are hidden from agents until you
+  allow them. In **ask me** mode, each write opens a system dialog on your screen that the
+  agent cannot click or bypass.
 - **Config drift checks.** gw tracks each app's command, endpoint, and permissions. If an
   app's config changes unexpectedly, you're asked to approve it again.
 - **Secrets stay out of chats.** gw prompts you for keys directly. Even reading a stored

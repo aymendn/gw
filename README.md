@@ -23,7 +23,7 @@
 **gw** is a local Rust proxy that sits between your AI agents (Claude Code, Codex, Cursor,
 OpenCode, Gemini CLI, and more) and your apps (Gmail, Notion, TickTick, GitHub, or any MCP
 server). Connect an app once and every agent shares it—with lazy tool loading, named accounts,
-and an OS confirmation dialog before anything is sent, edited, or deleted.
+and read-only by default: nothing is sent, edited, or deleted unless you allow it.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/how-it-works-dark.svg">

@@ -24,7 +24,7 @@ Changes take effect immediately.
 ```toml
 use_when = "asked"                    # or "relevant": use gw whenever a request needs an app
 idle_minutes = 10                     # shut down an app after this many idle minutes
-confirm = "dialog"                    # or "deny" (read-only) or "off" (never prompt)
+confirm = "deny"                      # write tools: "deny" (read-only, hidden), "dialog" (ask), "off" (auto-accept)
 
 [servers.name]                        # tools are exposed as name.tool
 url = "https://example.com/mcp"       # remote MCP server...

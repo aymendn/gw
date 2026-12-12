@@ -28,10 +28,12 @@ default = true
 
 ## Per-tool rules
 
-Read-only tools run freely; anything that sends, edits, or deletes pops up a native
-confirmation dialog. To override a tool, open the app in `gw ui` and click **runs**,
-**asks**, or **blocked** next to it—for example, letting an agent read mail while blocking
-`create_draft`. Wildcard patterns like `send_*` also work in `config.toml`, and an exact tool
+Read-only tools run freely. By default gw is read-only: tools that send, edit, or delete are
+hidden from agents, as if they didn't exist. Switch to **ask me** (a native confirmation
+dialog before each write) or **auto-accept** under *Write tools* in `gw ui` → config. To
+override one tool, open the app in `gw ui` and click **runs**, **asks**, or **off** next to
+it—for example, letting an agent create drafts while everything else stays read-only. A
+tool's own setting wins over the gateway mode. Wildcard patterns like `send_*` also work in `config.toml`, and an exact tool
 name always wins over a pattern.
 
 ## Google sign-in
