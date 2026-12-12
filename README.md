@@ -20,8 +20,8 @@
 <br>
 
 Connect Gmail, TickTick, Notion, GitHub or any MCP server once. Every AI agent on your
-computer can then use them, but only when you say so. Until then the agent sees five tiny
-tools and nothing runs.
+computer can then use them: only when you say so, or whenever a request needs one, as you
+choose. Agents see which apps you have and five tiny tools; nothing runs until they need it.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/how-it-works-dark.svg">
@@ -32,8 +32,11 @@ tools and nothing runs.
 
 ### Why it's light
 
-Connected directly, every app sends its whole tool list to the agent before you say
-anything. Through gw, the agent sees five small tools and opens an app only when it needs it.
+Connected directly, many agents load every app's whole tool list before you say anything:
+139,000 tokens for the apps below. Claude Code now hides MCP tools behind its own search, so
+there the saving is smaller; elsewhere it's all of it. Through gw, every agent sees the same
+five small tools and opens an app only when it needs it, and with fewer tools in view it
+picks the right one more often.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/tokens-dark.svg">
@@ -71,7 +74,9 @@ the skills agents read, what they did, and the config. It runs only on your comp
 ## Start
 
 ```sh
-cargo install --path .
+brew tap aymendn/gw https://github.com/aymendn/gw && brew install aymendn/gw/gw
+# or
+curl -fsSL https://raw.githubusercontent.com/aymendn/gw/master/install.sh | sh
 gw setup
 ```
 
@@ -81,6 +86,11 @@ Antigravity, Gemini CLI, Pi, Hermes Agent, OpenClaw, Cursor). Restart your agent
 > **Set up gw for me.**
 
 It does the rest. You approve, sign in, and never paste a password into a chat.
+
+From source: `./install.sh` in a checkout (needs Rust; Node too if you change the web page).
+`gw setup` asks once whether agents should use gw only when you say "gw", or whenever a
+request needs one of your apps. Change it later in `gw ui` (config) or with
+`gw setup --use-when asked|relevant`.
 
 Prefer clicking? `gw ui` opens everything in your browser: your apps and accounts, skills,
 what agents did, and the config, with a terminal that shows each command as it runs.
@@ -111,6 +121,13 @@ in `config.toml`:
 alias = "work"
 default = true
 ```
+
+### What each tool may do
+
+Read-only tools run freely; anything that sends, changes or deletes asks you first. To
+change one, open the app in `gw ui` and click **runs**, **asks** or **blocked** next to
+the tool: let an agent list and read mail but never create a draft, say. Patterns like
+`send_*` go in `config.toml`; a tool's own name beats a pattern.
 
 ### Google
 
@@ -203,6 +220,7 @@ What it doesn't do:
 Edits apply at once.
 
 ```toml
+use_when = "asked"                    # or "relevant": whenever a request needs an app
 idle_minutes = 10                     # stop an app after this long unused
 confirm = "dialog"                    # or "deny" (read-only) or "off" (never ask)
 
@@ -220,11 +238,19 @@ oauth = { client = "secret:app" }     # for services that need your own app key
 
 allow = ["get_*"]                     # runs without asking
 confirm = ["export_*"]                # always asks
-deny = ["*delete*"]                   # never runs
+deny = ["*delete*", "create_draft"]   # never runs (an exact name beats a pattern)
 start_timeout_secs = 90
 call_timeout_secs = 180
 enabled = true
 ```
+
+### Coming next
+
+- **Your agents, side by side.** Each agent's own MCP servers and skills, what they cost in
+  tokens, and copying a skill from one agent to another.
+- **Smaller answers.** Big responses trimmed before they reach the agent: only the fields
+  asked for, pages instead of everything, and large results saved to a file with a short
+  summary, always saying what was left out.
 
 ### Platforms
 
