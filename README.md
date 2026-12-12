@@ -1,20 +1,58 @@
-# gw
+<p align="center">
+  <img src="assets/logo.svg" width="96" height="96" alt="gw">
+</p>
 
-All your apps for every AI agent: **silent until asked, nothing sent or deleted without your
-OK.**
+<h1 align="center">gw</h1>
+
+<p align="center">
+  <b>All your apps, for every AI agent.</b><br>
+  Silent until asked. Nothing sent or deleted without your OK.
+</p>
+
+<p align="center">
+  <a href="#start">Start</a> ·
+  <a href="#adding-apps">Adding apps</a> ·
+  <a href="#several-accounts">Accounts</a> ·
+  <a href="#skills">Skills</a> ·
+  <a href="#safety">Safety</a>
+</p>
+
+<br>
 
 Connect Gmail, TickTick, Notion, GitHub or any MCP server once. Every AI agent on your
 computer can then use them, but only when you say so. Until then the agent sees five tiny
 tools and nothing runs.
 
-```
-Claude Code ─┐
-Codex ───────┼─► gw ──► gmail · gmail-work · ticktick · notion · ...
-OpenCode ────┤          (connected only while in use)
-Antigravity ─┘
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/how-it-works-dark.svg">
+  <img src="assets/how-it-works-light.svg" width="100%" alt="AI agents talk to gw, which routes each call to the right app and account, with skills behind it">
+</picture>
 
 > **gw: what's on my list today, and any mail I need to answer?**
+
+### Why it's light
+
+Connected directly, every app sends its whole tool list to the agent before you say
+anything. Through gw, the agent sees five small tools and opens an app only when it needs it.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/tokens-dark.svg">
+  <img src="assets/tokens-light.svg" width="100%" alt="Every app connected directly: 139,000 tokens. Through gw: 600 tokens, 99.6% less">
+</picture>
+
+### In your browser
+
+`gw ui` shows everything on one page: your apps and their accounts, what each tool may do,
+the skills agents read, what they did, and the config. It runs only on your computer.
+
+<img src="assets/screenshots/apps.png" width="100%" alt="An app's page in gw ui: two Gmail accounts, the default one, recent calls and what each tool may do">
+
+<p>
+  <img src="assets/screenshots/skills.png" width="49%" alt="Editing a skill: plain markdown with colored titles">
+  <img src="assets/screenshots/config.png" width="49%" alt="Editing config.toml with suggestions">
+</p>
+
+<img src="assets/screenshots/add.png" width="100%" alt="Adding an app, or another account of one you have">
 
 ## Start
 
@@ -30,6 +68,9 @@ Antigravity, Gemini CLI, Pi, Hermes Agent, OpenClaw, Cursor). Restart your agent
 
 It does the rest. You approve, sign in, and never paste a password into a chat.
 
+Prefer clicking? `gw ui` opens everything in your browser: your apps and accounts, skills,
+what agents did, and the config, with a terminal that shows each command as it runs.
+
 ## Adding apps
 
 Ask your agent, use `gw tui`, or:
@@ -37,10 +78,24 @@ Ask your agent, use `gw tui`, or:
 ```sh
 gw apps                          # what can be added by name; `gw apps mail` searches
 gw add ticktick                  # shows a sign-in link: Enter opens it, c copies it
-gw add gmail --account work      # a second account
+gw add gmail --account work      # a second account: gmail-work
 gw add mytool https://example.com/mcp           # any remote MCP server
 gw add other -- npx -y some-mcp-server@1.2.3    # any local one
 gw remove ticktick
+```
+
+### Several accounts
+
+Add a second account with `--account work` (or **+ account** in `gw ui`). Agents then see
+one Gmail with two accounts and pick by what you say: "check my work mail" uses the
+account aliased `work`. Mark one `default = true` and it's used when you don't say; with no
+default, the agent asks you which one instead of guessing. Set both in `gw ui` (edit) or
+in `config.toml`:
+
+```toml
+[servers.gmail-work]
+alias = "work"
+default = true
 ```
 
 ### Google
@@ -119,6 +174,7 @@ What it doesn't do:
 |---|---|
 | `gw status` | what's set up, what's running, what needs attention (including sign-ins about to expire) |
 | `gw tui` | everything on one screen |
+| `gw ui` | the same in your browser (only on this computer, opened by a private link) |
 | `gw auth APP` | sign in again |
 | `gw skills [add/update/remove]` | skills |
 | `gw secret set/get/list/rm` | API keys. `set` asks you; or use `--file` / `--stdin` |
