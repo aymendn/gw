@@ -35,18 +35,16 @@ before anything is sent, edited, or deleted.
 
 > **gw: what's on my list today, and any mail I need to answer?**
 
-### Why it's light
+### **139K → 600 tokens** (99.6% less)
 
-When you wire MCP servers directly into an agent, many clients dump every tool schema into
-context before you type a word—about 139,000 tokens for the 7 apps below. (Claude Code now
-hides MCP tools behind its own tool search, so the token win there is smaller; in Codex,
-Cursor, and others you save almost all of it.) Through gw, every agent sees the same 5 tiny
-tools and only opens an app when needed. Fewer tools in view also means fewer wrong tool calls.
+Connecting 7 apps directly dumps **139,000 tokens** of tool schemas into context before your first message. Through `gw`, every agent sees **5 small tools (~600 tokens)** and only loads an app when needed.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/tokens-dark.svg">
-  <img src="assets/tokens-light.svg" width="100%" alt="Every app connected directly: 139,000 tokens. Through gw: 600 tokens, 99.6% less">
+  <img src="assets/tokens-light.svg" width="100%" alt="139,000 tokens connected directly vs 600 tokens through gw — 99.6% less">
 </picture>
+
+<sub>Measured on 7 apps (260 tools) before the first prompt (~4 chars/token). Claude Code now hides MCP tools behind its own tool search, so the token win is biggest in Codex, Cursor, and other clients—and fewer tools in view means fewer wrong tool calls everywhere.</sub>
 
 ### Web UI
 
