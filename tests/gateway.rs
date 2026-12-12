@@ -540,3 +540,44 @@ fn apps_that_cannot_work_say_so() {
     let found = c.tool("gw_search", json!({"query": "anything"})).unwrap();
     assert!(found.contains("keyless is not ready"), "{found}");
 }
+
+/// Two accounts of one app: the agent names one by alias, or gets asked to.
+#[test]
+fn several_accounts_of_one_app() {
+    let env = Env::new(
+        "[servers.gmail]\n$SERVER\nalias = \"personal\"\n[servers.gmail-work]\n$SERVER\nalias = \"work\"\n",
+    );
+    let mut c = env.client();
+
+    let skills = c.tool("gw_skills", json!({})).unwrap();
+    assert!(skills.contains("Accounts:"), "{skills}");
+    assert!(skills.contains("`gmail-work` (alias `work`)"), "{skills}");
+
+    // No default and no account named: refused, with what to ask.
+    let err = c.call("gmail.get_info", json!({})).unwrap_err();
+    assert!(err.contains("ask them"), "{err}");
+
+    let picked = c.tool(
+        "gw_call",
+        json!({"tool": "gmail.get_info", "account": "work", "args": {}}),
+    );
+    assert!(picked.is_ok(), "{picked:?}");
+    let err = c
+        .tool(
+            "gw_call",
+            json!({"tool": "gmail.get_info", "account": "school"}),
+        )
+        .unwrap_err();
+    assert!(err.contains("no account"), "{err}");
+    let log = std::fs::read_to_string(env.home().join("audit.log")).unwrap();
+    assert!(log.contains("\"gmail-work.get_info\""), "{log}");
+
+    // A default ends the question.
+    let config = std::fs::read_to_string(env.home().join("config.toml")).unwrap();
+    std::fs::write(
+        env.home().join("config.toml"),
+        config.replace("alias = \"work\"", "alias = \"work\"\ndefault = true"),
+    )
+    .unwrap();
+    assert!(c.call("gmail.get_info", json!({})).is_ok());
+}

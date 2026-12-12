@@ -21,7 +21,7 @@ use crate::human::{self, Answer};
 use crate::index::Index;
 use crate::policy::{self, Decision};
 use crate::vault::Vault;
-use crate::{audit, catalog, skills};
+use crate::{accounts, audit, catalog, skills};
 
 const INSTRUCTIONS: &str = "gw is the user's private gateway to their personal services. \
 Use its tools ONLY when the user's latest message starts with `gw` or `gw:`, or asks for gw or \
@@ -46,6 +46,7 @@ fn tools() -> Vec<Tool> {
         t
     };
     let text = json!({"type": "string"});
+    let account = json!({"type": "string", "description": "Which account, when the app has several: its alias or id. Leave out for the default."});
     vec![
         tool(
             "gw_skills",
@@ -68,7 +69,7 @@ fn tools() -> Vec<Tool> {
         tool(
             "gw_describe",
             "Get a tool's description and argument schema.",
-            json!({"type": "object", "properties": {"tool": text}, "required": ["tool"]}),
+            json!({"type": "object", "properties": {"tool": text, "account": account}, "required": ["tool"]}),
             true,
         ),
         tool(
@@ -76,6 +77,7 @@ fn tools() -> Vec<Tool> {
             "Call a tool. The user may be asked to approve it on screen; if they decline, stop.",
             json!({"type": "object", "properties": {
                 "tool": {"type": "string", "description": "service.tool"},
+                "account": account,
                 "args": {"type": "object"}
             }, "required": ["tool"]}),
             false,
@@ -170,7 +172,10 @@ impl Gateway {
             "gw_skills" => Ok(text(self.overview(&config))),
             "gw_skill" => Ok(text(self.skill(&config, need("name")?).await?)),
             "gw_search" => self.search(&config, string(args, "query"), string(args, "service")),
-            "gw_describe" => self.describe(&config, need("tool")?).await,
+            "gw_describe" => {
+                self.describe(&config, need("tool")?, string(args, "account"))
+                    .await
+            }
             "gw_call" => {
                 // Some models send the object as a JSON string.
                 let call_args = match args.get("args") {
@@ -182,7 +187,8 @@ impl Gateway {
                     }
                     Some(_) => bail!("`args` must be an object"),
                 };
-                self.call(&config, need("tool")?, call_args, client, context)
+                let account = string(args, "account");
+                self.call(&config, need("tool")?, account, call_args, client, context)
                     .await
             }
             other => bail!("unknown tool {other}"),
@@ -217,16 +223,40 @@ impl Gateway {
         let (_, general) = skills::overview(&self.home, config, &index);
         let problems = self.problems(config, &index);
         let mut out = String::from("Apps (open one with gw_skill before using it):\n");
+        let status = |id: &str| match problems.get(id) {
+            Some(problem) => format!(" [NOT READY: {problem}]"),
+            None if !index.servers.contains_key(id) => {
+                format!(" [not checked yet; `gw index {id}` makes its tools searchable]")
+            }
+            None => " [ready]".into(),
+        };
+        let mut shown: Vec<&str> = Vec::new();
+        let mut several = false;
         for (id, _) in config.enabled() {
+            let app = accounts::app_of(id);
+            if shown.contains(&app) {
+                continue;
+            }
+            shown.push(app);
             let about = catalog::of(id).map_or(String::new(), |a| format!(": {}", a.app.about));
-            let status = match problems.get(id) {
-                Some(problem) => format!(" [NOT READY: {problem}]"),
-                None if !index.servers.contains_key(id) => {
-                    format!(" [not checked yet; `gw index {id}` makes its tools searchable]")
-                }
-                None => " [ready]".into(),
-            };
-            out.push_str(&format!("- {id}{about}{status}\n"));
+            let list = accounts::of(config, app);
+            if list.len() < 2 {
+                out.push_str(&format!("- {id}{about}{}\n", status(id)));
+                continue;
+            }
+            several = true;
+            out.push_str(&format!("- {app}{about}. Accounts:\n"));
+            for account in list {
+                let line = accounts::describe(config, account);
+                out.push_str(&format!("  - {line}{}\n", status(account)));
+            }
+        }
+        if several {
+            out.push_str(
+                "For an app with several accounts, call `app.tool` with `account` set to the one the user means (by alias); \
+                 leave it out to use the default. With no default and nothing said, ask the user which account. \
+                 Say which account you used.\n",
+            );
         }
         if config.enabled().next().is_none() {
             out.push_str("(none set up yet)\n");
@@ -266,6 +296,20 @@ impl Gateway {
                 "Skills for {id} (read one with gw_skill when it fits):\n{list}"
             ));
         }
+        let app = accounts::app_of(id);
+        let list = accounts::of(config, app);
+        if list.len() > 1 {
+            let names: Vec<String> = list.iter().map(|a| accounts::describe(config, a)).collect();
+            let default = match accounts::default_of(config, &list) {
+                Some(d) => format!("Without `account`, `{d}` is used."),
+                None => "There is no default: unless the user said which, ask them.".into(),
+            };
+            out.push(format!(
+                "{app} has {} accounts: {}. Call `{app}.tool` with `account`. {default}",
+                list.len(),
+                names.join(", ")
+            ));
+        }
         Some(out.join("\n\n")).filter(|s| !s.is_empty())
     }
 
@@ -285,6 +329,13 @@ impl Gateway {
         let goes_by = |id: &&str| skills::names_for(config, id).iter().any(|n| n == name);
         let app = servers.iter().find(|id| **id == name);
         let app = app.or_else(|| servers.iter().find(|id| goes_by(id)));
+        let by_alias = |id: &&&str| {
+            config.servers[**id]
+                .alias
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(name))
+        };
+        let app = app.or_else(|| servers.iter().find(by_alias));
         if let Some(&id) = app {
             self.introduced.lock().unwrap().insert(id.to_owned());
             return Ok(self.introduction(config, id).unwrap_or_else(|| {
@@ -323,10 +374,25 @@ impl Gateway {
         }
         let index = Index::load(&self.home);
         let limit = if query.is_some() { 10 } else { 100 };
-        let hits = index.search(config, query.unwrap_or(""), service, limit);
         let mut out = String::new();
         let mut new_apps: Vec<&str> = Vec::new();
+        let mut listed: HashSet<(String, String)> = HashSet::new();
+        let service = service.map(|s| accounts::app_of(s).to_owned());
+        let service = service.as_deref();
+        // `gmail` covers all its accounts; the index matches app names too.
+        let hits = index.search(config, query.unwrap_or(""), service, usize::MAX);
+        let hits = hits.into_iter().take(limit * 4);
         for (id, tool) in hits {
+            // Several accounts of one app have the same tools: list them once, as `app.tool`.
+            let app = accounts::app_of(id);
+            let shown = if accounts::of(config, app).len() > 1 {
+                app
+            } else {
+                id
+            };
+            if !listed.insert((shown.to_owned(), tool.name.to_string())) || listed.len() > limit {
+                continue;
+            }
             if !new_apps.contains(&id)
                 && !self.introduced.lock().unwrap().contains(id)
                 && self.introduction(config, id).is_some()
@@ -346,7 +412,7 @@ impl Gateway {
                 Decision::Confirm => " [asks user]",
                 Decision::Deny => " [blocked]",
             };
-            out.push_str(&format!("{id}.{}{note}: {line}\n", tool.name));
+            out.push_str(&format!("{shown}.{}{note}: {line}\n", tool.name));
         }
         if out.is_empty() {
             out.push_str("No matching tools. Try other words, or `service` alone.\n");
@@ -359,7 +425,7 @@ impl Gateway {
         }
         let problems = self.problems(config, &index);
         for (id, _) in config.enabled() {
-            if service.is_some_and(|s| s != id) {
+            if service.is_some_and(|s| s != id && s != accounts::app_of(id)) {
                 continue;
             }
             match problems.get(id) {
@@ -374,11 +440,16 @@ impl Gateway {
     }
 
     /// Look a tool up, starting its server if it isn't in the index yet.
-    async fn find(&self, config: &Config, tool_id: &str) -> Result<(String, Tool)> {
-        let (id, name) = tool_id
+    async fn find(
+        &self,
+        config: &Config,
+        tool_id: &str,
+        account: Option<&str>,
+    ) -> Result<(String, Tool)> {
+        let (service, name) = tool_id
             .split_once('.')
             .context("tool must look like `service.tool` (use gw_search)")?;
-        config.server(id)?;
+        let id = &accounts::resolve(config, service, account)?;
         if let Some(tool) = Index::load(&self.home).tool(id, name) {
             return Ok((id.to_owned(), tool.clone()));
         }
@@ -387,18 +458,23 @@ impl Gateway {
         let tool = index
             .tool(id, name)
             .with_context(|| format!("{id} has no tool named {name} (use gw_search)"))?;
-        Ok((id.to_owned(), tool.clone()))
+        Ok((id.clone(), tool.clone()))
     }
 
-    async fn describe(&self, config: &Config, tool_id: &str) -> Result<CallToolResult> {
-        let (id, tool) = self.find(config, tool_id).await?;
+    async fn describe(
+        &self,
+        config: &Config,
+        tool_id: &str,
+        account: Option<&str>,
+    ) -> Result<CallToolResult> {
+        let (id, tool) = self.find(config, tool_id, account).await?;
         let policy = match policy::decide(config.server(&id)?, &tool) {
             Decision::Allow => "runs without asking",
             Decision::Confirm => "asks the user first",
             Decision::Deny => "blocked",
         };
         let mut result = text(serde_json::to_string(&json!({
-            "tool": tool_id,
+            "tool": format!("{id}.{}", tool.name),
             "policy": policy,
             "description": tool.description,
             "args": tool.input_schema,
@@ -411,11 +487,21 @@ impl Gateway {
         &self,
         config: &Config,
         tool_id: &str,
+        account: Option<&str>,
         args: JsonObject,
         client: &str,
         context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResult> {
         let began = Instant::now();
+        // Logged as the account it went to.
+        let (tool_id, account) = &match tool_id.split_once('.') {
+            Some((service, name)) => match accounts::resolve(config, service, account) {
+                Ok(id) => (format!("{id}.{name}"), None),
+                // Left as asked, so the same error reaches the agent.
+                Err(_) => (tool_id.to_owned(), account),
+            },
+            None => (tool_id.to_owned(), account),
+        };
         let mut entry = audit::Entry {
             at: audit::now(),
             client: client.to_owned(),
@@ -425,7 +511,7 @@ impl Gateway {
             ms: 0,
         };
         let result = self
-            .checked_call(config, tool_id, args, &mut entry.result, context)
+            .checked_call(config, tool_id, *account, args, &mut entry.result, context)
             .await;
         if entry.result.is_empty() {
             let failed = result.as_ref().map_or(true, |r| r.is_error == Some(true));
@@ -442,11 +528,12 @@ impl Gateway {
         &self,
         config: &Config,
         tool_id: &str,
+        account: Option<&str>,
         args: JsonObject,
         outcome: &mut String,
         context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResult> {
-        let (id, tool) = self.find(config, tool_id).await?;
+        let (id, tool) = self.find(config, tool_id, account).await?;
         match policy::decide(config.server(&id)?, &tool) {
             Decision::Allow => {}
             Decision::Deny => {

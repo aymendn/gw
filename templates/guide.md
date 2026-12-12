@@ -33,6 +33,7 @@ MCP server). You set it up and run it for them; they only approve, sign in and p
 |---|---|
 | A listed app | `gw add notion` |
 | A second account | `gw add gmail --account work` (becomes `gmail-work`) |
+| Name an account, or make it the default | `alias = "work"` / `default = true` under `[servers.gmail-work]` |
 | Any remote MCP server | `gw add NAME https://example.com/mcp` |
 | ...that needs a token | `gw add NAME https://example.com/mcp --bearer NAME_token` |
 | A local MCP server | `gw add NAME --env API_KEY=secret:NAME_key -- npx -y some-mcp@1.2.3` |
@@ -61,8 +62,10 @@ If a work account blocks this, its Google administrator has to allow it.
    `notion/meeting-prep`.
 3. `gw_search` finds tools, `gw_call` runs them.
 
-Each account is its own app, so say which one you used, and ask when it isn't clear which
-to use. If you don't have these tools, restart the agent; if that doesn't help, run
+When an app has several accounts (`gmail`, `gmail-work`), `gw_skills` lists them with
+their aliases. Call `gmail.tool` with `account` set to the one the user means; leave it out
+for the default. With no default and nothing said, gw refuses: ask the user which one. Say
+which account you used. If you don't have these tools, restart the agent; if that doesn't help, run
 `gw agents`.
 
 ## Skills ("remember how I like my email", "find a skill for X")

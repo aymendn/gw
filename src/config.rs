@@ -51,6 +51,10 @@ pub enum ConfirmMode {
 #[serde(deny_unknown_fields, default)]
 pub struct Server {
     pub enabled: Option<bool>,
+    /// What the person calls this account (`work`), when an app has several.
+    pub alias: Option<String>,
+    /// The account used when an agent doesn't say which.
+    pub default: Option<bool>,
     /// Skill file to use; defaults to the server's own name.
     pub skill: Option<String>,
 
@@ -207,6 +211,7 @@ impl Config {
             );
             server.validate().with_context(|| format!("server {id}"))?;
         }
+        crate::accounts::check(&config)?;
         Ok(config)
     }
 
