@@ -66,6 +66,11 @@ impl GwHome {
         self.cache().join("tools.json")
     }
 
+    /// Tracks when the occasional GitHub star hint was last shown.
+    pub fn star_hint(&self) -> PathBuf {
+        self.cache().join("star-hint")
+    }
+
     pub fn cache(&self) -> PathBuf {
         self.root.join("cache")
     }

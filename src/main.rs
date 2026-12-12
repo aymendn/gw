@@ -157,7 +157,16 @@ fn main() {
 fn run(cli: Cli) -> Result<()> {
     let home = GwHome::resolve()?;
     let rt = manage::runtime;
-    match cli.command {
+    let show_hint = !matches!(
+        cli.command,
+        Command::Stdio
+            | Command::Serve { .. }
+            | Command::Tui
+            | Command::Ui { .. }
+            | Command::Guide
+            | Command::Secret(SecretCmd::Get { .. })
+    );
+    let res = match cli.command {
         Command::Setup { no_agents } => manage::setup(&home, !no_agents),
         Command::Apps { query } => manage::list_apps(&home, &query.join(" ")),
         Command::Add(args) => rt()?.block_on(manage::add(&home, args)),
@@ -198,7 +207,11 @@ fn run(cli: Cli) -> Result<()> {
         Command::Stdio => service::stdio(&home),
         Command::Serve { detach: true } => service::spawn_detached(&home),
         Command::Serve { detach: false } => rt()?.block_on(service::run(&home)),
+    };
+    if res.is_ok() && show_hint {
+        maybe_show_star_hint(&home);
     }
+    res
 }
 
 fn open(home: &GwHome) -> Result<Vault> {
@@ -278,4 +291,89 @@ fn secret_cmd(home: &GwHome, cmd: SecretCmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+const GITHUB_URL: &str = "https://github.com/aymendn/gw";
+const HINT_FIRST_AFTER_RUNS: u64 = 3;
+const HINT_MIN_RUNS: u64 = 8;
+const HINT_COOLDOWN_SECS: u64 = 7 * 24 * 60 * 60;
+
+fn maybe_show_star_hint(home: &GwHome) {
+    if !std::io::stdout().is_terminal()
+        || !std::io::stderr().is_terminal()
+        || std::env::var_os("CI").is_some()
+        || !home.cache().is_dir()
+    {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if check_star_hint(&home.star_hint(), now) {
+        if std::env::var_os("NO_COLOR").is_none() {
+            eprintln!("\n\x1b[2mEnjoying gw? Please star us on GitHub: {GITHUB_URL}\x1b[0m");
+        } else {
+            eprintln!("\nEnjoying gw? Please star us on GitHub: {GITHUB_URL}");
+        }
+    }
+}
+
+fn check_star_hint(path: &std::path::Path, now: u64) -> bool {
+    let (runs, last_shown) = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| {
+            let mut parts = s.split_whitespace();
+            let r = parts.next()?.parse::<u64>().ok()?;
+            let t = parts.next()?.parse::<u64>().ok()?;
+            Some((r, t))
+        })
+        .unwrap_or((0, 0));
+
+    let runs = runs.saturating_add(1);
+    let show = if last_shown == 0 {
+        runs >= HINT_FIRST_AFTER_RUNS
+    } else {
+        runs >= HINT_MIN_RUNS && now.saturating_sub(last_shown) >= HINT_COOLDOWN_SECS
+    };
+
+    let next = if show {
+        format!("0 {now}\n")
+    } else {
+        format!("{runs} {last_shown}\n")
+    };
+    let _ = std::fs::write(path, next);
+    show
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn star_hint_cadence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("star-hint");
+        let day = 24 * 60 * 60;
+        let t0 = 1_700_000_000;
+
+        // First two runs: silent. Third run: show.
+        assert!(!check_star_hint(&path, t0));
+        assert!(!check_star_hint(&path, t0 + 10));
+        assert!(check_star_hint(&path, t0 + 20));
+
+        // Even after many runs, don't show again before the 7-day cooldown.
+        for i in 1..=10 {
+            assert!(!check_star_hint(&path, t0 + 20 + i * 60));
+        }
+
+        // Once 7 days have passed (and >= 8 runs accumulated), show again.
+        assert!(check_star_hint(&path, t0 + 20 + 7 * day));
+
+        // After showing, even 30 days later, wait until >= 8 runs have happened.
+        for _ in 0..7 {
+            assert!(!check_star_hint(&path, t0 + 40 * day));
+        }
+        assert!(check_star_hint(&path, t0 + 40 * day));
+    }
 }
