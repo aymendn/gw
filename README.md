@@ -5,68 +5,67 @@
 <h1 align="center">gw</h1>
 
 <p align="center">
-  <b>All your apps, for every AI agent.</b><br>
-  Silent until asked. Nothing sent or deleted without your OK.
+  <b>One local MCP gateway for all your AI agents.</b><br>
+  Connect your apps once. Keep multiple accounts straight. Approve writes with a native dialog.
 </p>
 
 <p align="center">
-  <a href="#start">Start</a> ·
-  <a href="#adding-apps">Adding apps</a> ·
-  <a href="#several-accounts">Accounts</a> ·
+  <a href="#start">Install</a> ·
+  <a href="#adding-apps">Apps</a> ·
+  <a href="#multiple-accounts">Accounts</a> ·
   <a href="#skills">Skills</a> ·
   <a href="#safety">Safety</a>
 </p>
 
 <br>
 
-Connect Gmail, TickTick, Notion, GitHub or any MCP server once. Every AI agent on your
-computer can then use them: only when you say so, or whenever a request needs one, as you
-choose. Agents see which apps you have and five tiny tools; nothing runs until they need it.
+If you bounce between Claude Code, Codex, Cursor, or other AI agents, you end up configuring
+and signing into the same MCP servers over and over. **gw** is a small local Rust proxy that
+sits between all of your agents and your apps (Gmail, Notion, TickTick, GitHub, or any MCP
+server).
+
+Connect an app once and every agent on your machine can use it—with named accounts, on-demand
+loading so agents only see 5 small tools instead of hundreds, and an OS confirmation dialog
+before anything is sent, edited, or deleted.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/how-it-works-dark.svg">
-  <img src="assets/how-it-works-light.svg" width="100%" alt="AI agents talk to gw, which routes each call to the right app and account, with skills behind it">
+  <img src="assets/how-it-works-light.svg" width="100%" alt="AI agents talk to gw, which routes each call to the right app and account, with skills loaded on demand">
 </picture>
 
 > **gw: what's on my list today, and any mail I need to answer?**
 
 ### Why it's light
 
-Connected directly, many agents load every app's whole tool list before you say anything:
-139,000 tokens for the apps below. Claude Code now hides MCP tools behind its own search, so
-there the saving is smaller; elsewhere it's all of it. Through gw, every agent sees the same
-five small tools and opens an app only when it needs it, and with fewer tools in view it
-picks the right one more often.
+When you wire MCP servers directly into an agent, many clients dump every tool schema into
+context before you type a word—about 139,000 tokens for the 7 apps below. (Claude Code now
+hides MCP tools behind its own tool search, so the token win there is smaller; in Codex,
+Cursor, and others you save almost all of it.) Through gw, every agent sees the same 5 tiny
+tools and only opens an app when needed. Fewer tools in view also means fewer wrong tool calls.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/tokens-dark.svg">
   <img src="assets/tokens-light.svg" width="100%" alt="Every app connected directly: 139,000 tokens. Through gw: 600 tokens, 99.6% less">
 </picture>
 
-### In your browser
+### Web UI
 
-`gw ui` shows everything on one page: your apps and their accounts, what each tool may do,
-the skills agents read, what they did, and the config. It runs only on your computer.
+Run `gw ui` to manage everything from your browser (localhost only): apps and accounts,
+per-tool permissions, skills, recent call logs, and `config.toml`.
+
+<img src="assets/screenshots/apps.png" width="100%" alt="An app's page in gw ui: two Gmail accounts, the default one, recent calls and what each tool may do">
+
+**Apps & accounts** — See every account and which one is the default, recent calls, and toggle any tool between *runs*, *asks*, and *blocked*.
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="assets/screenshots/apps.png" width="100%" alt="An app's page in gw ui: two Gmail accounts, the default one, recent calls and what each tool may do">
-      <p><b>Apps and accounts</b><br>Each app with its accounts and which one is the default, its skills, recent calls, and whether each tool runs freely or asks you first.</p>
-    </td>
-    <td width="50%" valign="top">
-      <img src="assets/screenshots/add.png" width="100%" alt="Adding an app, or another account of one you have">
-      <p><b>Add an app</b><br>Search by name to add an app, or another account of one you already have.</p>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
       <img src="assets/screenshots/skills.png" width="100%" alt="Editing a skill: plain markdown with colored titles">
-      <p><b>Skills</b><br>Write the notes agents read before using an app, in plain markdown.</p>
+      <p><b>Skills</b><br>Markdown notes and instructions that agents load only when using that app.</p>
     </td>
     <td width="50%" valign="top">
       <img src="assets/screenshots/config.png" width="100%" alt="Editing config.toml with suggestions">
-      <p><b>Config</b><br>Edit <code>config.toml</code> with suggestions and live checks; it saves once it's valid.</p>
+      <p><b>Config</b><br>Edit <code>config.toml</code> with autocomplete and live validation; saves automatically once valid.</p>
     </td>
   </tr>
 </table>
@@ -80,41 +79,40 @@ curl -fsSL https://raw.githubusercontent.com/aymendn/gw/master/install.sh | sh
 gw setup
 ```
 
-That creates `~/.gw` and connects the AI agents it finds (Claude Code, Codex, OpenCode,
-Antigravity, Gemini CLI, Pi, Hermes Agent, OpenClaw, Cursor). Restart your agent and tell it:
+`gw setup` creates `~/.gw` and wires up the agents it finds on your machine (Claude Code,
+Codex, Cursor, OpenCode, Gemini CLI, Antigravity, Pi, Hermes Agent, OpenClaw). Restart your
+agent and tell it:
 
 > **Set up gw for me.**
 
-It does the rest. You approve, sign in, and never paste a password into a chat.
+It handles the rest—you just approve and sign in, without ever pasting a token into chat.
 
-From source: `./install.sh` in a checkout (needs Rust; Node too if you change the web page).
-`gw setup` asks once whether agents should use gw only when you say "gw", or whenever a
-request needs one of your apps. Change it later in `gw ui` (config) or with
-`gw setup --use-when asked|relevant`.
-
-Prefer clicking? `gw ui` opens everything in your browser: your apps and accounts, skills,
-what agents did, and the config, with a terminal that shows each command as it runs.
+- **Trigger mode:** `gw setup` asks whether agents should only use gw when you mention "gw"
+  (`asked`, the default) or automatically whenever a request needs one of your apps
+  (`relevant`). Change it anytime in `gw ui` (Config) or via `gw setup --use-when asked|relevant`.
+- **Prefer a GUI?** Run `gw ui` to open the local dashboard with a built-in terminal view.
+- **Building from source:** Run `./install.sh` inside a checkout (requires Rust, plus Node if
+  you edit `ui/`).
 
 ## Adding apps
 
-Ask your agent, use `gw tui`, or:
+Ask your agent to add one, use `gw ui` / `gw tui`, or run:
 
 ```sh
-gw apps                          # what can be added by name; `gw apps mail` searches
-gw add ticktick                  # shows a sign-in link: Enter opens it, c copies it
-gw add gmail --account work      # a second account: gmail-work
-gw add mytool https://example.com/mcp           # any remote MCP server
-gw add other -- npx -y some-mcp-server@1.2.3    # any local one
+gw apps                                        # browse built-in apps; `gw apps mail` searches
+gw add ticktick                                # prints a sign-in link (Enter opens, c copies)
+gw add gmail --account work                    # add a second account as gmail-work
+gw add mytool https://example.com/mcp          # any remote MCP server
+gw add other -- npx -y some-mcp-server@1.2.3   # any local MCP server
 gw remove ticktick
 ```
 
-### Several accounts
+### Multiple accounts
 
-Add a second account with `--account work` (or **+ account** in `gw ui`). Agents then see
-one Gmail with two accounts and pick by what you say: "check my work mail" uses the
-account aliased `work`. Mark one `default = true` and it's used when you don't say; with no
-default, the agent asks you which one instead of guessing. Set both in `gw ui` (edit) or
-in `config.toml`:
+Add another account with `--account work` (or **+ account** in `gw ui`). Agents see one Gmail
+with two accounts and pick based on what you ask—"check my work mail" routes to the `work`
+alias. Set `default = true` on one account to use it when you don't specify; without a
+default, the agent asks instead of guessing.
 
 ```toml
 [servers.gmail-work]
@@ -122,123 +120,125 @@ alias = "work"
 default = true
 ```
 
-### What each tool may do
+### Per-tool rules
 
-Read-only tools run freely; anything that sends, changes or deletes asks you first. To
-change one, open the app in `gw ui` and click **runs**, **asks** or **blocked** next to
-the tool: let an agent list and read mail but never create a draft, say. Patterns like
-`send_*` go in `config.toml`; a tool's own name beats a pattern.
+Read-only tools run freely; anything that sends, edits, or deletes pops up a confirmation
+dialog. To override a tool, open the app in `gw ui` and click **runs**, **asks**, or
+**blocked** next to it—for example, letting an agent read mail while blocking `create_draft`.
+Wildcard patterns like `send_*` also work in `config.toml`, and an exact tool name always
+wins over a pattern.
 
-### Google
+### Google sign-in
 
-Google requires everyone to have their own free app key, one per Google account. `gw add
-gmail` opens the page with everything filled in: create a project, download the file, and gw
-picks it up and signs you in. It takes a minute, it's needed once, and it's shared by Gmail,
-Calendar, Drive and Tasks on that account.
+Google requires your own free OAuth app key (one per Google account). `gw add gmail` opens
+Google Cloud with the fields pre-filled: create a project, download the JSON, and gw picks it
+up and completes sign-in. You only do this once per account—Gmail, Calendar, Drive, and Tasks
+all share it.
 
-Why not just a "Sign in with Google" button? An app that has one must pass Google's review,
-and all of its users share one small daily allowance for AI agents. With your own key you get
-your own allowance, and your mail goes through nobody else.
+Why not a hosted "Sign in with Google" button? A shared OAuth app requires Google's review and
+forces every user to share one small daily quota. With your own key you get your own quota,
+and your data never touches a third-party server.
 
 ## Skills
 
-A skill teaches agents to do something well. They're text files in `~/.gw/skills`:
+Skills are plain markdown files in `~/.gw/skills` that tell agents how you want an app used:
 
-| | |
+| File | Scope |
 |---|---|
-| `gmail.md` | your notes on an app: how you like it used |
-| `notion/meeting-prep` | a skill for an app |
-| `daily-brief.md` | a skill for anything |
+| `gmail.md` | Your personal notes for an app |
+| `notion/meeting-prep` | A reusable skill for a specific app |
+| `daily-brief.md` | A general skill for anything |
 
-Many app makers publish good ones. `gw add` gets them for you, and some apps bring their own.
-Agents see none of it until they open an app; then they get your notes and one line per skill,
-and read a skill only when it fits.
+Many app makers ship official skills—`gw add` pulls them in automatically. Agents don't see
+them until they actually open an app; then they get your notes plus a one-line index of
+available skills, loading the full text only when relevant.
 
 ```sh
-gw skills                              # what's there, and what could be added
-gw skills add notion                   # an app's skills, from its maker
-gw skills add owner/repo name          # any from GitHub, after your OK
-gw skills update                       # newer versions; your edits stay
+gw skills                       # list installed and available skills
+gw skills add notion            # install an app's official skills
+gw skills add owner/repo name   # install from GitHub (asks for your OK)
+gw skills update                # pull updates without overwriting your edits
 ```
 
-Edit them in `gw tui`: pick one on the left, click into the text on the right and type. It's a
-plain text box, and saves by itself.
+Edit skills in `gw ui` (or `gw tui`) with live markdown highlighting and autosave.
 
-## Your secrets
+## Secrets
 
-Keys and sign-ins live in `~/.gw/secrets.json`, a plain file only your user can read (like
-`~/.aws/credentials` or `~/.ssh`). Nothing to type, no code to keep. The last five versions
-are kept in `~/.gw/backups`.
+API keys and OAuth tokens are stored in `~/.gw/secrets.json` with user-only permissions (the
+same model as `~/.aws/credentials` or `~/.ssh`). No master password to re-type; the last five
+versions are backed up in `~/.gw/backups`.
 
-New computer? `gw export FILE` here, `gw import FILE` there, then delete `FILE`. Lost it all?
-Nothing is gone for good: sign in to your apps again.
+Moving to a new machine? Run `gw export FILE` on the old one, `gw import FILE` on the new
+one, then delete `FILE`.
 
 ## Safety
 
-- **You approve what matters.** Only clearly read-only tools run freely. Sending, changing
-  and deleting open a window on your screen, which the AI can't answer.
-- **Changes are noticed.** What an app runs, receives and may do is remembered. If its
-  settings change, you're asked again.
-- **Secrets stay out of chats.** gw asks you for keys itself. Showing a stored one through
-  gw needs your approval too, and agents are told never to open the secrets file.
-- **Skills are text.** Programs in them are left out, and any that aren't from an app's own
-  maker need your approval.
-- **Apps can't see each other.** Each local one gets its own home folder and none of your
-  environment.
-- **Nothing on the network.** Agents reach gw through a socket only your user can open. The
-  one exception is a local port that is open while you sign in.
-- **A log of every call**, in `~/.gw/audit.log`: what was called, never the contents.
+- **Native write approvals.** Read-only tools run freely; sending, modifying, or deleting opens
+  a system dialog on your screen that the agent cannot click or bypass.
+- **Config drift checks.** gw tracks each app's command, endpoint, and permissions. If an
+  app's config changes unexpectedly, you're asked to approve it again.
+- **Secrets stay out of chats.** gw prompts you for keys directly. Even reading a stored
+  secret through gw requires confirmation, and agents are instructed never to touch
+  `secrets.json`.
+- **Text-only skills.** Executable scripts inside skills are ignored, and third-party skills
+  require your approval before install.
+- **Isolated local apps.** Each local MCP server runs with its own home directory and a clean
+  environment—no shared env vars.
+- **Local-only transport.** Agents talk to gw over a user-only Unix socket. The only TCP port
+  ever opened is a temporary localhost callback during OAuth sign-in.
+- **Audit log.** Every tool call is logged to `~/.gw/audit.log` (tool name and status, never
+  payload contents).
 
-What it doesn't do:
+**What gw does not do:**
 
-- Protect you from malware, or from an agent you let run any shell command. Anything
-  running as you can read `~/.gw/secrets.json`, as it can `~/.aws/credentials` or
-  `~/.ssh`. `gw agents` adds deny rules so Claude Code won't read the secrets, backups
-  or `run/` (its file tools and plain `cat`; a script it runs still could). Other agents
-  have no such setting; they are only asked not to.
-- Sandbox local MCP servers. They are ordinary programs; add ones you trust, pin versions.
-  While one runs, its own token files are in `~/.gw/run`.
+- It doesn't protect against malware or an agent you've given unrestricted shell access. Any
+  process running as your user can read `~/.gw/secrets.json`, just like `~/.aws/credentials`
+  or `~/.ssh`. `gw agents` adds deny rules so Claude Code won't read `secrets.json`,
+  `backups/`, or `run/` via its file tools or plain `cat`, though a shell script it runs still
+  could. Other agents don't support deny rules and are only instructed not to read them.
+- It doesn't OS-sandbox local MCP servers. They are normal local processes—only add servers
+  you trust and pin their versions. Active server token files live in `~/.gw/run`.
 
 ## Reference
 
-| | |
+| Command | What it does |
 |---|---|
-| `gw status` | what's set up, what's running, what needs attention (including sign-ins about to expire) |
-| `gw tui` | everything on one screen |
-| `gw ui` | the same in your browser (only on this computer, opened by a private link) |
-| `gw auth APP` | sign in again |
-| `gw skills [add/update/remove]` | skills |
-| `gw secret set/get/list/rm` | API keys. `set` asks you; or use `--file` / `--stdin` |
-| `gw index [APP]` | refresh the searchable tool list |
-| `gw stop [APP]` | stop one app, or the whole service |
-| `gw agents [--remove]` | connect or disconnect your AI agents |
-| `gw guide` | what the agents read |
-| `gw export FILE` / `gw import FILE` | move everything to another computer |
+| `gw ui` | Open the local web dashboard |
+| `gw tui` | Open the terminal UI |
+| `gw status` | Show configured apps, running state, and expiring sign-ins |
+| `gw auth APP` | Re-authenticate an app |
+| `gw skills [add\|update\|remove]` | Manage skills |
+| `gw secret set\|get\|list\|rm` | Manage secrets (`set` prompts you, or takes `--file` / `--stdin`) |
+| `gw index [APP]` | Refresh the searchable tool index |
+| `gw stop [APP]` | Stop one app, or shut down the background service |
+| `gw agents [--remove]` | Connect or disconnect installed AI agents |
+| `gw guide` | Print the instructions sent to agents |
+| `gw export FILE` / `gw import FILE` | Move your setup to another machine |
 
 ### `~/.gw/config.toml`
 
-Edits apply at once.
+Changes take effect immediately.
 
 ```toml
-use_when = "asked"                    # or "relevant": whenever a request needs an app
-idle_minutes = 10                     # stop an app after this long unused
-confirm = "dialog"                    # or "deny" (read-only) or "off" (never ask)
+use_when = "asked"                    # or "relevant": use gw whenever a request needs an app
+idle_minutes = 10                     # shut down an app after this many idle minutes
+confirm = "dialog"                    # or "deny" (read-only) or "off" (never prompt)
 
-[servers.name]                        # its tools are name.tool
-url = "https://example.com/mcp"       # a remote server...
-bearer = "secret:some_token"          # with a token instead of browser sign-in
+[servers.name]                        # tools are exposed as name.tool
+url = "https://example.com/mcp"       # remote MCP server...
+bearer = "secret:some_token"          # bearer token instead of OAuth
 headers = { X-Key = "secret:key" }
-oauth = { client = "secret:app" }     # for services that need your own app key
+oauth = { client = "secret:app" }     # for providers requiring your own OAuth app
 
-# command = "npx"                     # ...or a local one
+# command = "npx"                     # ...or a local MCP server
 # args = ["-y", "some-mcp@1.2.3"]
 # env = { API_KEY = "secret:key" }
 # files = { ".some/keys.json" = "secret:some_json" }
-# auth = { command = "npx", args = ["some-mcp", "login"] }   # its own sign-in
+# auth = { command = "npx", args = ["some-mcp", "login"] }
 
-allow = ["get_*"]                     # runs without asking
-confirm = ["export_*"]                # always asks
-deny = ["*delete*", "create_draft"]   # never runs (an exact name beats a pattern)
+allow = ["get_*"]                     # run without prompting
+confirm = ["export_*"]                # always prompt
+deny = ["*delete*", "create_draft"]   # always block (exact tool names beat patterns)
 start_timeout_secs = 90
 call_timeout_secs = 180
 enabled = true
@@ -246,22 +246,21 @@ enabled = true
 
 ### Coming next
 
-- **Your agents, side by side.** Each agent's own MCP servers and skills, what they cost in
-  tokens, and copying a skill from one agent to another.
-- **Smaller answers.** Big responses trimmed before they reach the agent: only the fields
-  asked for, pages instead of everything, and large results saved to a file with a short
-  summary, always saying what was left out.
+- **Cross-agent MCP & skill manager:** View every agent's MCP servers, skills, and token
+  footprint side by side, and copy skills between agents in one click.
+- **Response trimming:** Shrink oversized MCP responses before they hit context—field
+  filtering, pagination, and saving large payloads to disk with a short summary.
 
 ### Platforms
 
-macOS and Linux. On a computer without a screen, approvals go through your AI client if it
-supports that (MCP elicitation), and are refused otherwise. Windows is not supported yet.
+macOS and Linux. On headless machines, write approvals fall back to MCP elicitation if the
+client supports it, and are denied otherwise. Windows isn't supported yet.
 
 ### Under the hood
 
-One Rust binary, about 9 MB of memory while in use, nothing otherwise. The first agent to
-connect starts a small service shared by all of them; it exits after 15 idle minutes.
-Environment variable: `GW_HOME`.
+Single Rust binary (~9 MB RAM while active, zero when idle). The first agent that connects
+starts a shared local daemon, which exits automatically after 15 idle minutes. Override the
+data directory with `GW_HOME`.
 
-`cargo test` needs Python 3 and `curl`, and never touches your real gw. The app
-list is `templates/apps.toml`.
+`cargo test` requires Python 3 and `curl`, and never touches your real `~/.gw`. Built-in app
+templates live in `templates/apps.toml`.
