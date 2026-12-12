@@ -249,10 +249,16 @@ fn lazy_start_search_and_stop() {
     assert!(run(&env.home(), &["index"], "").contains("fake: ready, 7 tools"));
     let found = c.tool("gw_search", json!({"query": "fake info"})).unwrap();
     assert!(found.starts_with("fake.get_info: "), "{found}");
+    // Read-only: write tools and blocked tools are hidden, as if they didn't exist.
     let all = c.tool("gw_search", json!({"service": "fake"})).unwrap();
     assert!(
-        all.contains("send_thing [asks user]") && all.contains("delete_everything [blocked]"),
+        all.contains("fake.get_info") && !all.contains("send_thing") && !all.contains("delete_everything"),
         "{all}"
+    );
+    assert!(
+        c.tool("gw_describe", json!({"tool": "fake.send_thing"}))
+            .unwrap_err()
+            .contains("no tool named")
     );
     assert!(run(&env.home(), &["status"], "").contains("stopped"));
 
@@ -270,16 +276,9 @@ fn lazy_start_search_and_stop() {
     assert!(info["env"]["HOME"].as_str().unwrap().ends_with("/run/fake"));
 
     // Rules hold.
-    assert!(
-        c.call("fake.send_thing", json!({}))
-            .unwrap_err()
-            .contains("read-only")
-    );
-    assert!(
-        c.call("fake.delete_everything", json!({}))
-            .unwrap_err()
-            .contains("blocked")
-    );
+    for hidden in ["fake.send_thing", "fake.delete_everything"] {
+        assert!(c.call(hidden, json!({})).unwrap_err().contains("no tool named"));
+    }
     assert!(
         c.call("off.anything", json!({}))
             .unwrap_err()
@@ -325,7 +324,7 @@ fn skills_come_with_the_app_they_are_for() {
     write("brief.md", "---\ndescription: My day\n---\nBe brief.");
     assert!(run(&env.home(), &["index"], "").contains("7 tools and 1 skill(s) of its own"));
 
-    // At first: only that the app and general skills exist.
+    // gw_skills shows apps, their key tools, their skills (name + description), and general skills.
     let mut c = env.client();
     let all = c.tool("gw_skills", json!({})).unwrap();
     assert!(
@@ -333,7 +332,15 @@ fn skills_come_with_the_app_they_are_for() {
         "{all}"
     );
     assert!(
-        !all.contains("fake/plan") && !all.contains("tricks") && !all.contains("secret"),
+        all.contains("tools:") && all.contains("get_info"),
+        "{all}"
+    );
+    assert!(
+        all.contains("- fake/plan: Make plans.") && all.contains("- fake/tricks: Do tricks"),
+        "{all}"
+    );
+    assert!(
+        !all.contains("Plan well") && !all.contains("secret"),
         "{all}"
     );
 
@@ -455,7 +462,7 @@ fn servers_can_ask_the_person() {
 
 #[test]
 fn changed_servers_need_approval_again() {
-    let env = Env::new("[servers.fake]\n$SERVER\n");
+    let env = Env::new("confirm = \"dialog\"\n[servers.fake]\n$SERVER\n");
     run(&env.home(), &["index"], "");
     env.stop();
     let config = env.home().join("config.toml");
@@ -466,7 +473,7 @@ fn changed_servers_need_approval_again() {
     // Every way an agent might loosen things, while it runs and while it doesn't.
     for edited in [
         format!("{approved}allow = [\"*\"]\n"),
-        format!("confirm = \"off\"\n{approved}"),
+        approved.replace("confirm = \"dialog\"", "confirm = \"off\""),
         format!("path = [\"/tmp\"]\n{approved}"),
         "[servers.fake]\ncommand = \"touch\"\nargs = [\"pwned\"]\n".to_owned(),
     ] {

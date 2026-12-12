@@ -15,7 +15,7 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, RoleServer};
 use serde_json::{Value, json};
 
-use crate::config::{Config, ConfirmMode, UseWhen};
+use crate::config::{Config, UseWhen};
 use crate::downstream::Manager;
 use crate::home::GwHome;
 use crate::human::{self, Answer};
@@ -24,9 +24,21 @@ use crate::policy::{self, Decision};
 use crate::vault::Vault;
 use crate::{accounts, audit, catalog, skills};
 
+/// A tool that is blocked, reported to agents as missing.
+#[derive(Debug)]
+struct Hidden(String);
+
+impl std::fmt::Display for Hidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Hidden {}
+
 /// The person's apps in a few words: `Gmail (work, school), Notion`. Agents see this
 /// before they call anything, so it stays short: no tools, no skills.
-fn apps_line(config: &Config) -> String {
+pub(crate) fn apps_line(config: &Config) -> String {
     let mut shown: Vec<&str> = Vec::new();
     let mut out: Vec<String> = Vec::new();
     for (id, _) in config.enabled() {
@@ -51,6 +63,52 @@ fn apps_line(config: &Config) -> String {
         true => "none connected yet".into(),
         false => out.join(", "),
     }
+}
+
+/// Up to a handful of key tool names for an app, so `gw_skills` gives an immediate
+/// sense of what the app can do without dumping full schemas.
+fn top_tools_line(config: &Config, index: &Index, accounts: &[&str]) -> Option<String> {
+    const LIMIT: usize = 6;
+    let (id, tools) = accounts
+        .iter()
+        .find_map(|id| index.servers.get(*id).map(|t| (*id, t)))?;
+    let server = config.servers.get(id)?;
+    let mut usable: Vec<(u8, usize, &str)> = tools
+        .iter()
+        .enumerate()
+        .filter_map(|(i, tool)| {
+            let decision = policy::decide(config.confirm, server, tool);
+            if decision == Decision::Deny {
+                return None;
+            }
+            let lower = tool.name.to_ascii_lowercase();
+            let common = [
+                "search", "list", "get", "read", "find", "fetch", "create", "send", "add",
+                "update", "post",
+            ]
+            .iter()
+            .any(|v| lower.contains(v));
+            let rank = match (decision, common) {
+                (Decision::Allow, true) => 0,
+                (Decision::Allow, false) => 1,
+                (Decision::Confirm, true) => 2,
+                (Decision::Confirm, false) => 3,
+                (Decision::Deny, _) => unreachable!(),
+            };
+            Some((rank, i, tool.name.as_ref()))
+        })
+        .collect();
+    if usable.is_empty() {
+        return None;
+    }
+    usable.sort_by_key(|&(rank, idx, _)| (rank, idx));
+    let total = usable.len();
+    let names: Vec<&str> = usable.into_iter().take(LIMIT).map(|(_, _, n)| n).collect();
+    let mut line = names.join(", ");
+    if total > LIMIT {
+        line.push_str(&format!(" (+{} more via gw_search)", total - LIMIT));
+    }
+    Some(line)
 }
 
 fn instructions(config: &Config) -> String {
@@ -273,7 +331,7 @@ impl Gateway {
 
     fn overview(&self, config: &Config) -> String {
         let index = Index::load(&self.home);
-        let (_, general) = skills::overview(&self.home, config, &index);
+        let (app_skills, general) = skills::overview(&self.home, config, &index);
         let problems = self.problems(config, &index);
         let mut out = String::from("Apps (open one with gw_skill before using it):\n");
         let status = |id: &str| match problems.get(id) {
@@ -295,13 +353,35 @@ impl Gateway {
             let list = accounts::of(config, app);
             if list.len() < 2 {
                 out.push_str(&format!("- {id}{about}{}\n", status(id)));
-                continue;
+            } else {
+                several = true;
+                out.push_str(&format!("- {app}{about}. Accounts:\n"));
+                for account in &list {
+                    let line = accounts::describe(config, account);
+                    out.push_str(&format!("  - {line}{}\n", status(account)));
+                }
             }
-            several = true;
-            out.push_str(&format!("- {app}{about}. Accounts:\n"));
-            for account in list {
-                let line = accounts::describe(config, account);
-                out.push_str(&format!("  - {line}{}\n", status(account)));
+            if let Some(tools_line) = top_tools_line(config, &index, &list) {
+                out.push_str(&format!("  tools: {tools_line}\n"));
+            }
+            let skill_group = app_skills
+                .iter()
+                .find(|a| a.name == app || a.name == *id);
+            if let Some(group) = skill_group {
+                let mut entries: Vec<String> = Vec::new();
+                for skill in &group.skills {
+                    entries.push(format!("  - {}: {}", skill.name, skill.description()));
+                }
+                for (name, description) in &group.offered {
+                    entries.push(format!("  - {name}: {description}"));
+                }
+                if !entries.is_empty() {
+                    out.push_str("  skills:\n");
+                    for entry in entries {
+                        out.push_str(&entry);
+                        out.push('\n');
+                    }
+                }
             }
         }
         if several {
@@ -434,7 +514,13 @@ impl Gateway {
         let service = service.as_deref();
         // `gmail` covers all its accounts; the index matches app names too.
         let hits = index.search(config, query.unwrap_or(""), service, usize::MAX);
-        let hits = hits.into_iter().take(limit * 4);
+        // Blocked tools are hidden: as far as agents know, they don't exist.
+        let hits = hits
+            .into_iter()
+            .filter(|(id, tool)| {
+                policy::decide(config.confirm, &config.servers[*id], tool) != Decision::Deny
+            })
+            .take(limit * 4);
         for (id, tool) in hits {
             // Several accounts of one app have the same tools: list them once, as `app.tool`.
             let app = accounts::app_of(id);
@@ -460,10 +546,9 @@ impl Gateway {
                 .chars()
                 .take(120)
                 .collect();
-            let note = match policy::decide(&config.servers[id], tool) {
-                Decision::Allow => "",
+            let note = match policy::decide(config.confirm, &config.servers[id], tool) {
                 Decision::Confirm => " [asks user]",
-                Decision::Deny => " [blocked]",
+                Decision::Allow | Decision::Deny => "",
             };
             out.push_str(&format!("{shown}.{}{note}: {line}\n", tool.name));
         }
@@ -492,7 +577,8 @@ impl Gateway {
         Ok(text(out))
     }
 
-    /// Look a tool up, starting its server if it isn't in the index yet.
+    /// Look a tool up, starting its server if it isn't in the index yet. A blocked tool
+    /// is reported missing, the same as one that doesn't exist.
     async fn find(
         &self,
         config: &Config,
@@ -503,15 +589,19 @@ impl Gateway {
             .split_once('.')
             .context("tool must look like `service.tool` (use gw_search)")?;
         let id = &accounts::resolve(config, service, account)?;
-        if let Some(tool) = Index::load(&self.home).tool(id, name) {
-            return Ok((id.to_owned(), tool.clone()));
+        let missing = || format!("{id} has no tool named {name} (use gw_search)");
+        let tool = match Index::load(&self.home).tool(id, name) {
+            Some(tool) => tool.clone(),
+            None => {
+                self.manager.ensure_started(config, id).await?;
+                let index = Index::load(&self.home);
+                index.tool(id, name).with_context(missing)?.clone()
+            }
+        };
+        if policy::decide(config.confirm, config.server(id)?, &tool) == Decision::Deny {
+            bail!(Hidden(missing()));
         }
-        self.manager.ensure_started(config, id).await?;
-        let index = Index::load(&self.home);
-        let tool = index
-            .tool(id, name)
-            .with_context(|| format!("{id} has no tool named {name} (use gw_search)"))?;
-        Ok((id.clone(), tool.clone()))
+        Ok((id.clone(), tool))
     }
 
     async fn describe(
@@ -521,10 +611,9 @@ impl Gateway {
         account: Option<&str>,
     ) -> Result<CallToolResult> {
         let (id, tool) = self.find(config, tool_id, account).await?;
-        let policy = match policy::decide(config.server(&id)?, &tool) {
-            Decision::Allow => "runs without asking",
+        let policy = match policy::decide(config.confirm, config.server(&id)?, &tool) {
             Decision::Confirm => "asks the user first",
-            Decision::Deny => "blocked",
+            Decision::Allow | Decision::Deny => "runs without asking",
         };
         let mut result = text(serde_json::to_string(&json!({
             "tool": format!("{id}.{}", tool.name),
@@ -586,25 +675,22 @@ impl Gateway {
         outcome: &mut String,
         context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResult> {
-        let (id, tool) = self.find(config, tool_id, account).await?;
-        match policy::decide(config.server(&id)?, &tool) {
-            Decision::Allow => {}
-            Decision::Deny => {
-                *outcome = "denied".into();
-                bail!("{tool_id} is blocked by the user's config. Don't work around it.");
+        let (id, tool) = match self.find(config, tool_id, account).await {
+            Ok(found) => found,
+            Err(e) => {
+                if e.is::<Hidden>() {
+                    *outcome = "denied".into();
+                }
+                return Err(e);
             }
+        };
+        match policy::decide(config.confirm, config.server(&id)?, &tool) {
+            Decision::Allow => {}
+            // `find` never returns a blocked tool.
+            Decision::Deny => unreachable!(),
             Decision::Confirm => {
-                let answer = match config.confirm {
-                    ConfirmMode::Off => Answer::Approved,
-                    ConfirmMode::Deny => {
-                        *outcome = "denied".into();
-                        bail!("This gateway is set to read-only, so nothing ran.");
-                    }
-                    ConfirmMode::Dialog => {
-                        let args = serde_json::to_string_pretty(&args)?;
-                        ask(policy::question(tool_id, &args), context).await
-                    }
-                };
+                let args = serde_json::to_string_pretty(&args)?;
+                let answer = ask(policy::question(tool_id, &args), context).await;
                 let refusal = match answer {
                     Answer::Approved => None,
                     Answer::Declined => Some((

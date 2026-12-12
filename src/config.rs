@@ -17,7 +17,7 @@ pub struct Config {
     pub idle_minutes: u64,
     /// Exit the whole service after this long with no clients connected.
     pub exit_minutes: u64,
-    /// What happens when a tool needs confirmation.
+    /// What write tools do when they have no rule of their own.
     pub confirm: ConfirmMode,
     /// When agents should reach for gw.
     pub use_when: UseWhen,
@@ -31,7 +31,7 @@ impl Default for Config {
         Self {
             idle_minutes: 10,
             exit_minutes: 15,
-            confirm: ConfirmMode::Dialog,
+            confirm: ConfirmMode::Deny,
             use_when: UseWhen::Asked,
             path: Vec::new(),
             servers: BTreeMap::new(),
@@ -42,12 +42,22 @@ impl Default for Config {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ConfirmMode {
-    /// Ask the person.
+    /// Ask the person before each write.
     Dialog,
-    /// Refuse anything that would need confirmation (read-only gateway).
+    /// Read-only gateway (the default): write tools are hidden, as if they didn't exist.
     Deny,
-    /// Never ask.
+    /// Auto-accept: write tools run without asking. Dangerous.
     Off,
+}
+
+impl ConfirmMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            ConfirmMode::Dialog => "dialog",
+            ConfirmMode::Deny => "deny",
+            ConfirmMode::Off => "off",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
@@ -277,7 +287,9 @@ pub fn edit(
     change(&mut doc)?;
     let text = doc.to_string();
     Config::parse(&text)?;
-    crate::vault::atomic_write(&path, text.as_bytes())
+    crate::vault::atomic_write(&path, text.as_bytes())?;
+    crate::agents::refresh_skills(home);
+    Ok(())
 }
 
 /// Set `use_when`.

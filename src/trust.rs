@@ -19,7 +19,13 @@ pub fn fingerprint(config: &Config, server: &Server) -> String {
     server.skill = None;
     server.start_timeout_secs = None;
     server.call_timeout_secs = None;
-    serde_json::to_string(&(&server, config.confirm, &config.path)).unwrap_or_default()
+    // Only auto-accept loosens things; read-only and ask-me are the same for this, so
+    // switching between them (or the default becoming read-only) needs no new yes.
+    let confirm = match config.confirm {
+        ConfirmMode::Off => ConfirmMode::Off,
+        ConfirmMode::Dialog | ConfirmMode::Deny => ConfirmMode::Deny,
+    };
+    serde_json::to_string(&(&server, confirm, &config.path)).unwrap_or_default()
 }
 
 /// Make sure the person approved this server as it is now, asking if not. Blocking.
@@ -73,7 +79,7 @@ fn summary(config: &Config, id: &str, server: &Server, changed: bool) -> String 
         ));
     }
     if config.confirm == ConfirmMode::Off {
-        out.push_str("\nWARNING: approval prompts are OFF for everything.\n");
+        out.push_str("\nWARNING: auto-accept is ON: write tools run without asking you.\n");
     }
     if !config.path.is_empty() {
         out.push_str(&format!("Programs come from: {}\n", config.path.join(", ")));
@@ -92,6 +98,7 @@ mod tests {
         let base = print(&parse("[servers.a]\nurl = \"https://a.com\""));
         for same in [
             "idle_minutes = 3\n[servers.a]\nurl = \"https://a.com\"\nskill = \"x\"",
+            "confirm = \"dialog\"\n[servers.a]\nurl = \"https://a.com\"",
             "[servers.a]\nurl = \"https://a.com\"\nenabled = true\ncall_timeout_secs = 9",
         ] {
             assert_eq!(print(&parse(same)), base, "{same}");
@@ -113,7 +120,7 @@ mod tests {
             "https://a.com",
             "secrets: k",
             "WITHOUT asking you: x",
-            "are OFF",
+            "auto-accept is ON",
         ] {
             assert!(text.contains(part), "{part} missing in {text}");
         }

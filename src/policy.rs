@@ -1,11 +1,13 @@
 //! Which tools run freely, which need the person's OK, and which never run.
 //!
 //! Enforced here rather than in the client, because through the gateway a client only
-//! ever sees `gw_call`. Anything not clearly read-only needs confirmation.
+//! ever sees `gw_call`. Anything not clearly read-only is a write: the gateway-wide
+//! `confirm` mode says what writes do (hidden, ask, or run), and a rule for one tool wins
+//! over that mode. A tool that ends up blocked is hidden: agents can't find or call it.
 
 use rmcp::model::Tool;
 
-use crate::config::Server;
+use crate::config::{ConfirmMode, Server};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
@@ -71,10 +73,21 @@ const WRITE: &[&str] = &[
     "publish",
 ];
 
-pub fn decide(server: &Server, tool: &Tool) -> Decision {
+/// What happens to a call of this tool: the tool's own rule, or else its automatic
+/// kind under the gateway's mode.
+pub fn decide(mode: ConfirmMode, server: &Server, tool: &Tool) -> Decision {
     match ruled(server, tool.name.as_ref()) {
         Some((decision, _)) => decision,
-        None => automatic(tool),
+        None => default_for(mode, tool),
+    }
+}
+
+/// What a tool does without a rule of its own: reads run; writes follow the mode.
+pub fn default_for(mode: ConfirmMode, tool: &Tool) -> Decision {
+    match (automatic(tool), mode) {
+        (Decision::Confirm, ConfirmMode::Deny) => Decision::Deny,
+        (Decision::Confirm, ConfirmMode::Off) => Decision::Allow,
+        (decision, _) => decision,
     }
 }
 
@@ -101,7 +114,7 @@ pub fn ruled(server: &Server, name: &str) -> Option<(Decision, bool)> {
     None
 }
 
-/// Without rules: only clearly read-only tools run freely.
+/// Whether a tool reads (`Allow`) or may write (`Confirm`), from its name and hints.
 pub fn automatic(tool: &Tool) -> Decision {
     let name = tool.name.as_ref();
     let words = words(name);
@@ -189,7 +202,7 @@ mod tests {
             "youtube-list-subscriptions",
             "getTasks",
         ] {
-            assert_eq!(decide(&s, &tool(name)), Decision::Allow, "{name}");
+            assert_eq!(decide(ConfirmMode::Dialog, &s, &tool(name)), Decision::Allow, "{name}");
         }
         for name in [
             "send_gmail_message",
@@ -200,7 +213,25 @@ mod tests {
             "modify_gmail_message_labels",
             "something_unknown",
         ] {
-            assert_eq!(decide(&s, &tool(name)), Decision::Confirm, "{name}");
+            assert_eq!(decide(ConfirmMode::Dialog, &s, &tool(name)), Decision::Confirm, "{name}");
+        }
+    }
+
+    #[test]
+    fn writes_follow_the_mode_unless_a_tool_has_its_own_rule() {
+        let s = Server {
+            allow: vec!["send_reply".into()],
+            confirm: vec!["delete_draft".into()],
+            ..Default::default()
+        };
+        let d = |mode, name| decide(mode, &s, &tool(name));
+        assert_eq!(d(ConfirmMode::Deny, "send_email"), Decision::Deny);
+        assert_eq!(d(ConfirmMode::Dialog, "send_email"), Decision::Confirm);
+        assert_eq!(d(ConfirmMode::Off, "send_email"), Decision::Allow);
+        for mode in [ConfirmMode::Deny, ConfirmMode::Dialog, ConfirmMode::Off] {
+            assert_eq!(d(mode, "get_thing"), Decision::Allow);
+            assert_eq!(d(mode, "send_reply"), Decision::Allow);
+            assert_eq!(d(mode, "delete_draft"), Decision::Confirm);
         }
     }
 
@@ -209,13 +240,13 @@ mod tests {
         let s = Server::default();
         let mut t = tool("send_email");
         t.annotations = Some(ToolAnnotations::new().read_only(true));
-        assert_eq!(decide(&s, &t), Decision::Confirm);
+        assert_eq!(decide(ConfirmMode::Dialog, &s, &t), Decision::Confirm);
         let mut t = tool("get_thing");
         t.annotations = Some(ToolAnnotations::new().read_only(false));
-        assert_eq!(decide(&s, &t), Decision::Confirm);
+        assert_eq!(decide(ConfirmMode::Dialog, &s, &t), Decision::Confirm);
         let mut t = tool("weather");
         t.annotations = Some(ToolAnnotations::new().read_only(true));
-        assert_eq!(decide(&s, &t), Decision::Allow);
+        assert_eq!(decide(ConfirmMode::Dialog, &s, &t), Decision::Allow);
     }
 
     #[test]
@@ -226,9 +257,9 @@ mod tests {
             deny: vec!["*delete*".into()],
             ..Default::default()
         };
-        assert_eq!(decide(&s, &tool("create_task")), Decision::Allow);
-        assert_eq!(decide(&s, &tool("create_event")), Decision::Confirm);
-        assert_eq!(decide(&s, &tool("bulk_delete_tasks")), Decision::Deny);
+        assert_eq!(decide(ConfirmMode::Dialog, &s, &tool("create_task")), Decision::Allow);
+        assert_eq!(decide(ConfirmMode::Dialog, &s, &tool("create_event")), Decision::Confirm);
+        assert_eq!(decide(ConfirmMode::Dialog, &s, &tool("bulk_delete_tasks")), Decision::Deny);
     }
 
     #[test]
@@ -239,10 +270,10 @@ mod tests {
             confirm: vec!["send_*".into()],
             ..Default::default()
         };
-        assert_eq!(decide(&s, &tool("delete_draft")), Decision::Allow);
-        assert_eq!(decide(&s, &tool("delete_thread")), Decision::Deny);
-        assert_eq!(decide(&s, &tool("send_email")), Decision::Deny);
-        assert_eq!(decide(&s, &tool("send_reply")), Decision::Confirm);
+        assert_eq!(decide(ConfirmMode::Dialog, &s, &tool("delete_draft")), Decision::Allow);
+        assert_eq!(decide(ConfirmMode::Dialog, &s, &tool("delete_thread")), Decision::Deny);
+        assert_eq!(decide(ConfirmMode::Dialog, &s, &tool("send_email")), Decision::Deny);
+        assert_eq!(decide(ConfirmMode::Dialog, &s, &tool("send_reply")), Decision::Confirm);
         assert_eq!(ruled(&s, "delete_draft"), Some((Decision::Allow, true)));
         assert_eq!(ruled(&s, "get_thing"), None);
     }

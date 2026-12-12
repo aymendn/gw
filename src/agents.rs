@@ -6,12 +6,17 @@
 //! Claude Code is also told never to read gw's secrets (deny rules in its settings), since
 //! they sit in a plain file. Other agents have no such setting; the guide asks them.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
+
+use crate::config::{Config, UseWhen};
+use crate::gateway;
+use crate::home::GwHome;
 
 /// Marks a skill file as ours, so we never replace someone else's.
 const MARK: &str = "gw-stub:";
@@ -174,7 +179,9 @@ fn find(program: &str) -> Option<PathBuf> {
 pub fn run(remove: bool) -> Result<()> {
     let home = dirs::home_dir().context("no home folder")?;
     let gw = std::env::current_exe()?.to_string_lossy().into_owned();
-    let gw_root = crate::home::GwHome::resolve()?.root().to_path_buf();
+    let gw_home = GwHome::resolve()?;
+    let config = Config::load(&gw_home).unwrap_or_default();
+    let gw_root = gw_home.root().to_path_buf();
     let gw_root = fs::canonicalize(&gw_root).unwrap_or(gw_root);
     let agents: Vec<Agent> = known(&home, &gw, &gw_root)
         .into_iter()
@@ -185,7 +192,8 @@ pub fn run(remove: bool) -> Result<()> {
     }
     for agent in agents {
         let result = match remove {
-            false => write_skill(&agent.skills, &gw).and_then(|()| connect(&agent.connect, &gw)),
+            false => write_skill(&agent.skills, &gw, &config)
+                .and_then(|()| connect(&agent.connect, &gw)),
             true => remove_skill(&agent.skills).and_then(|()| disconnect(&agent.connect)),
         };
         match (result, remove) {
@@ -200,11 +208,51 @@ pub fn run(remove: bool) -> Result<()> {
     Ok(())
 }
 
-fn skill_text(gw: &str) -> String {
+/// Update already-installed `gw/SKILL.md` files so agent skill descriptions always reflect
+/// the current apps list and `use_when` mode. Best-effort; never creates new files or touches
+/// foreign skills.
+pub fn refresh_skills(gw_home: &GwHome) {
+    if cfg!(test) || std::env::var_os("GW_HOME").is_some() {
+        return;
+    }
+    let Ok(config) = Config::load(gw_home) else {
+        return;
+    };
+    let Some(home) = dirs::home_dir() else {
+        return;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let gw = exe.to_string_lossy().into_owned();
+    let gw_root = gw_home.root().to_path_buf();
+    let gw_root = fs::canonicalize(&gw_root).unwrap_or(gw_root);
+    let mut seen = HashSet::new();
+    for agent in known(&home, &gw, &gw_root) {
+        if !seen.insert(agent.skills.clone()) {
+            continue;
+        }
+        let file = agent.skills.join("gw/SKILL.md");
+        if matches!(ours(&file), Ok(true)) {
+            let _ = fs::write(&file, skill_text(&gw, &config));
+        }
+    }
+}
+
+fn skill_text(gw: &str, config: &Config) -> String {
+    let apps = gateway::apps_line(config);
+    let description = match config.use_when {
+        UseWhen::Asked => format!(
+            "Set up or use gw, the user's private gateway to their apps ({apps}). Only when the user mentions gw or the gateway."
+        ),
+        UseWhen::Relevant => format!(
+            "Set up or use gw, the user's gateway to their apps ({apps}). Use whenever a request needs one of them or the user mentions gw."
+        ),
+    };
     format!(
         "---
 name: gw
-description: Set up or use gw, the user's private gateway to their apps. Only when the user mentions gw or the gateway.
+description: {description}
 metadata:
   {MARK} \"1\"
 ---
@@ -223,13 +271,13 @@ fn ours(file: &Path) -> Result<bool> {
     }
 }
 
-fn write_skill(skills: &Path, gw: &str) -> Result<()> {
+fn write_skill(skills: &Path, gw: &str, config: &Config) -> Result<()> {
     let file = skills.join("gw/SKILL.md");
     if file.exists() && !ours(&file)? {
         bail!("{} exists and isn't ours", file.display());
     }
     fs::create_dir_all(skills.join("gw"))?;
-    fs::write(file, skill_text(gw))?;
+    fs::write(file, skill_text(gw, config))?;
     Ok(())
 }
 
@@ -595,16 +643,20 @@ mod tests {
     #[test]
     fn never_replaces_a_foreign_skill() {
         let dir = tempfile::tempdir().unwrap();
-        write_skill(dir.path(), "/gw").unwrap();
-        write_skill(dir.path(), "/gw2").unwrap();
+        let cfg = Config::parse("use_when = \"relevant\"\n[servers.gmail]\nurl = \"https://a.example/mcp\"\n").unwrap();
+        write_skill(dir.path(), "/gw", &Config::default()).unwrap();
+        write_skill(dir.path(), "/gw2", &cfg).unwrap();
         let file = dir.path().join("gw/SKILL.md");
-        assert!(fs::read_to_string(&file).unwrap().contains("/gw2 guide"));
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.contains("/gw2 guide"), "{text}");
+        assert!(text.contains("(Gmail)"), "{text}");
+        assert!(text.contains("whenever a request needs one"), "{text}");
         remove_skill(dir.path()).unwrap();
         assert!(!dir.path().join("gw").exists());
 
         fs::create_dir_all(dir.path().join("gw")).unwrap();
         fs::write(&file, "someone else's").unwrap();
-        assert!(write_skill(dir.path(), "/gw").is_err());
+        assert!(write_skill(dir.path(), "/gw", &cfg).is_err());
         remove_skill(dir.path()).unwrap();
         assert!(file.exists());
     }
