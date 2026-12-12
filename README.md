@@ -45,14 +45,28 @@ anything. Through gw, the agent sees five small tools and opens an app only when
 `gw ui` shows everything on one page: your apps and their accounts, what each tool may do,
 the skills agents read, what they did, and the config. It runs only on your computer.
 
-<img src="assets/screenshots/apps.png" width="100%" alt="An app's page in gw ui: two Gmail accounts, the default one, recent calls and what each tool may do">
-
-<p>
-  <img src="assets/screenshots/skills.png" width="49%" alt="Editing a skill: plain markdown with colored titles">
-  <img src="assets/screenshots/config.png" width="49%" alt="Editing config.toml with suggestions">
-</p>
-
-<img src="assets/screenshots/add.png" width="100%" alt="Adding an app, or another account of one you have">
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="assets/screenshots/apps.png" width="100%" alt="An app's page in gw ui: two Gmail accounts, the default one, recent calls and what each tool may do">
+      <p><b>Apps and accounts</b><br>Each app with its accounts and which one is the default, its skills, recent calls, and whether each tool runs freely or asks you first.</p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="assets/screenshots/add.png" width="100%" alt="Adding an app, or another account of one you have">
+      <p><b>Add an app</b><br>Search by name to add an app, or another account of one you already have.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="assets/screenshots/skills.png" width="100%" alt="Editing a skill: plain markdown with colored titles">
+      <p><b>Skills</b><br>Write the notes agents read before using an app, in plain markdown.</p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="assets/screenshots/config.png" width="100%" alt="Editing config.toml with suggestions">
+      <p><b>Config</b><br>Edit <code>config.toml</code> with suggestions and live checks; it saves once it's valid.</p>
+    </td>
+  </tr>
+</table>
 
 ## Start
 
