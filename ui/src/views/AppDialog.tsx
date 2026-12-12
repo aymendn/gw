@@ -11,8 +11,9 @@ import { Switch } from "@/components/ui/switch";
 import { Dot, Skeleton } from "@/components/ui/section";
 import { CallRow } from "./Activity";
 
-const RULES = { free: "runs freely", asks: "asks you", blocked: "blocked" } as const;
-const RULE_SHORT = { free: "runs", asks: "asks", blocked: "blocked" } as const;
+const RULES = { free: "runs freely", asks: "asks you", blocked: "hidden from agents" } as const;
+const RULE_SHORT = { free: "runs", asks: "asks", blocked: "off" } as const;
+const MODE = { deny: "read-only", dialog: "ask me", off: "auto-accept" } as const;
 const RULE_ON = {
   free: "bg-success/15 text-success-ink",
   asks: "bg-warning/15 text-warning-ink",
@@ -151,7 +152,7 @@ function View({ id, app, state }: { id: string; app?: AppRow; state?: State }) {
           </Section>
         )}
 
-        <Tools id={id} tools={detail?.tools} broken={!!app?.problem} reload={reload} />
+        <Tools id={id} tools={detail?.tools} mode={detail?.mode} broken={!!app?.problem} reload={reload} />
       </div>
     </>
   );
@@ -180,7 +181,7 @@ function Link({ name, about, tag, dim, to }: { name: string; about: string; tag?
   );
 }
 
-function Tools({ id, tools, broken, reload }: { id: string; tools?: Tool[]; broken: boolean; reload: () => Promise<void> }) {
+function Tools({ id, tools, mode, broken, reload }: { id: string; tools?: Tool[]; mode?: keyof typeof MODE; broken: boolean; reload: () => Promise<void> }) {
   const [only, setOnly] = useState<Rule | null>(null);
   const [all, setAll] = useState(false);
   // Shown at once while the change is saved.
@@ -228,6 +229,7 @@ function Tools({ id, tools, broken, reload }: { id: string; tools?: Tool[]; brok
         {shown.map((t) => (
           <div key={t.name} className="flex h-9 items-center gap-3 border-b border-divider px-3 last:border-b-0">
             <span className="w-52 shrink-0 truncate font-mono text-[12px]" title={t.name}>{t.name}</span>
+            {t.write && <Badge title="Can send, change or delete">write</Badge>}
             <span className="min-w-0 flex-1 truncate text-[12px] text-default-500" title={t.about}>{t.about}</span>
             <RuleSwitch tool={t} onChange={(r) => set(t.name, r)} />
           </div>
@@ -239,7 +241,14 @@ function Tools({ id, tools, broken, reload }: { id: string; tools?: Tool[]; brok
         )}
       </div>
       <p className={cn("mt-2 text-[12px] text-default-500", error && "text-danger-ink")}>
-        {error || "Click to choose what each tool may do. Without a choice, read-only tools run and the rest ask you."}
+        {error || (
+          <>
+            Choose per tool: <span className="font-mono">runs</span>, <span className="font-mono">asks</span> you first, or{" "}
+            <span className="font-mono">off</span> (hidden from agents). The dot marks the default: reading tools run, write tools follow
+            the gateway's mode{mode ? <> (now <span className="font-mono">{MODE[mode]}</span>)</> : null}, set in{" "}
+            <button onClick={() => go("config")} className="underline underline-offset-2 hover:text-foreground">config</button>.
+          </>
+        )}
       </p>
     </Section>
   );
@@ -251,7 +260,7 @@ function RuleSwitch({ tool, onChange }: { tool: Tool; onChange: (r: Rule) => voi
     <div role="radiogroup" aria-label={`${tool.name} may`} className="flex shrink-0 items-center rounded-full bg-default-100 p-0.5 dark:bg-default-200/50">
       {(["free", "asks", "blocked"] as const).map((r) => {
         const on = tool.rule === r;
-        const why = r === tool.auto ? "automatic for this tool" : on && tool.by === "pattern" ? "set by a pattern in its rules" : on ? "set by you" : `click: ${RULES[r]}`;
+        const why = r === tool.auto ? "default for this tool" : on && tool.by === "pattern" ? "set by a pattern in its rules" : on ? "set by you" : `click: ${RULES[r]}`;
         return (
           <button
             key={r}
@@ -336,7 +345,7 @@ function Edit({ app, siblings }: { app: AppRow; siblings: AppRow[] }) {
           <div className="mb-2 text-[12.5px] font-medium">Rules</div>
           <p className="mb-3 text-[12px] text-default-500">Tool names, separated by commas. <span className="font-mono">*</span> matches anything, like <span className="font-mono">get_*</span>. A tool's own name beats a pattern. Single tools are quicker to set from the list on the app's page.</p>
           <div className="space-y-2">
-            {([["allow", "Runs without asking", "success"], ["confirm", "Always asks", "warning"], ["deny", "Never runs", "danger"]] as const).map(([key, label, tone]) => (
+            {([["allow", "Runs without asking", "success"], ["confirm", "Always asks", "warning"], ["deny", "Off (hidden from agents)", "danger"]] as const).map(([key, label, tone]) => (
               <div key={key} className="flex items-center gap-3">
                 <Badge tone={tone} className="w-[140px] justify-center">{label}</Badge>
                 <Input

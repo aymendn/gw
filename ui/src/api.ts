@@ -84,6 +84,14 @@ export type AppRow = {
   state: string; tools: number | null; skills: number; problem: string | null;
 };
 export type UseWhen = "asked" | "relevant";
+export type ConfirmMode = "dialog" | "deny" | "off";
+export type Settings = {
+  use_when: UseWhen;
+  confirm: ConfirmMode;
+  idle_minutes: number;
+  exit_minutes: number;
+  path: string[];
+};
 export type State = { service: string; notices: string[]; apps: AppRow[]; use_when: UseWhen };
 export type CatalogApp = { name: string; title: string; about: string; tags: string; added: boolean };
 export type SkillItem = { name: string; about: string };
@@ -91,9 +99,10 @@ export type SkillApp = { app: string; title: string | null; notes: boolean; skil
 export type Skills = { apps: SkillApp[]; general: SkillItem[] };
 export type Entry = { at: number; client: string; tool: string; args: string[]; result: string; ms: number };
 export type Rule = "free" | "asks" | "blocked";
-/** `by`: who set the rule (this tool by name, or a pattern); `auto`: what it is without rules. */
-export type Tool = { name: string; about: string; rule: Rule; by: "you" | "pattern" | null; auto: Rule };
-export type AppDetail = { allow: string[]; confirm: string[]; deny: string[]; source: string; local: boolean; tools: Tool[]; calls: Entry[] };
+/** `by`: who set the rule (this tool by name, or a pattern); `auto`: what it is without rules
+ * (reads run, writes follow the gateway's mode); `write`: it may send, change or delete. */
+export type Tool = { name: string; about: string; rule: Rule; by: "you" | "pattern" | null; auto: Rule; write: boolean };
+export type AppDetail = { allow: string[]; confirm: string[]; deny: string[]; source: string; local: boolean; mode: ConfirmMode; tools: Tool[]; calls: Entry[] };
 export type Job = { cmd: string; output: string; done: boolean; ok: boolean };
 
 /** The `gw …` command a problem says to run, if the page may run it. */

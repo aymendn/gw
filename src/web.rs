@@ -92,7 +92,7 @@ pub async fn run(home: &GwHome, port: u16, open: bool) -> Result<()> {
         .route("/app", get(app_detail))
         .route("/server", axum::routing::patch(server_update))
         .route("/tool", axum::routing::patch(tool_rule))
-        .route("/settings", axum::routing::patch(settings_update))
+        .route("/settings", get(settings_read).patch(settings_update))
         .route("/activity", get(activity))
         .route("/keys", get(keys))
         .route("/config", get(config_read).put(config_write))
@@ -446,13 +446,15 @@ async fn app_detail(State(ui): Shared, Query(q): Query<Named>) -> Reply {
                     .iter()
                     .map(|t| {
                         let ruled = policy::ruled(server, &t.name);
-                        let rule = rule_name(policy::decide(server, t));
+                        let rule = rule_name(policy::decide(config.confirm, server, t));
                         // Who set it: you (this tool by name), a pattern, or nobody.
                         let by = ruled.map(|(_, exact)| if exact { "you" } else { "pattern" });
-                        let auto = rule_name(policy::automatic(t));
+                        // What it is without a rule: reads run, writes follow the mode.
+                        let auto = rule_name(policy::default_for(config.confirm, t));
+                        let write = policy::automatic(t) == policy::Decision::Confirm;
                         let about = t.description.as_deref().unwrap_or("");
                         let about = about.split(['\n', '.']).next().unwrap_or("").trim();
-                        json!({"name": t.name, "about": about, "rule": rule, "by": by, "auto": auto})
+                        json!({"name": t.name, "about": about, "rule": rule, "by": by, "auto": auto, "write": write})
                     })
                     .collect()
             })
@@ -477,6 +479,7 @@ async fn app_detail(State(ui): Shared, Query(q): Query<Named>) -> Reply {
             "deny": server.deny,
             "source": source,
             "local": server.command.is_some(),
+            "mode": config.confirm.name(),
             "tools": tools,
             "calls": calls,
         })))
@@ -525,7 +528,7 @@ async fn tool_rule(State(ui): Shared, Json(change): Json<ToolRule>) -> Reply {
         for list in [&mut without.allow, &mut without.confirm, &mut without.deny] {
             list.retain(|p| *p != change.tool);
         }
-        let needed = rule_name(policy::decide(&without, &tool)) != change.rule;
+        let needed = rule_name(policy::decide(config.confirm, &without, &tool)) != change.rule;
         config::edit(&home, |doc| {
             let server = doc
                 .get_mut("servers")
@@ -556,9 +559,28 @@ async fn tool_rule(State(ui): Shared, Json(change): Json<ToolRule>) -> Reply {
     .await
 }
 
+async fn settings_read(State(ui): Shared) -> Reply {
+    let home = ui.home.clone();
+    blocking(move || {
+        let config = Config::load(&home).unwrap_or_default();
+        Ok(Json(json!({
+            "use_when": config.use_when.name(),
+            "confirm": config.confirm.name(),
+            "idle_minutes": config.idle_minutes,
+            "exit_minutes": config.exit_minutes,
+            "path": config.path,
+        })))
+    })
+    .await
+}
+
 #[derive(Deserialize)]
 struct Settings {
     use_when: Option<config::UseWhen>,
+    confirm: Option<config::ConfirmMode>,
+    idle_minutes: Option<u64>,
+    exit_minutes: Option<u64>,
+    path: Option<Vec<String>>,
 }
 
 async fn settings_update(State(ui): Shared, Json(change): Json<Settings>) -> Reply {
@@ -566,6 +588,40 @@ async fn settings_update(State(ui): Shared, Json(change): Json<Settings>) -> Rep
     blocking(move || {
         if let Some(when) = change.use_when {
             config::set_use_when(&home, when)?;
+        }
+        if change.confirm.is_some()
+            || change.idle_minutes.is_some()
+            || change.exit_minutes.is_some()
+            || change.path.is_some()
+        {
+            config::edit(&home, |doc| {
+                if let Some(confirm) = change.confirm {
+                    doc.insert("confirm", toml_edit::value(confirm.name()));
+                }
+                if let Some(idle) = change.idle_minutes {
+                    doc.insert("idle_minutes", toml_edit::value(idle as i64));
+                }
+                if let Some(exit) = change.exit_minutes {
+                    doc.insert("exit_minutes", toml_edit::value(exit as i64));
+                }
+                if let Some(paths) = &change.path {
+                    let clean: Vec<&str> = paths
+                        .iter()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if clean.is_empty() {
+                        doc.remove("path");
+                    } else {
+                        let mut arr = toml_edit::Array::new();
+                        for p in clean {
+                            arr.push(p);
+                        }
+                        doc.insert("path", toml_edit::value(arr));
+                    }
+                }
+                Ok(())
+            })?;
         }
         Ok(Json(json!({"ok": true})))
     })
@@ -602,6 +658,7 @@ async fn config_read(State(ui): Shared) -> Reply {
 async fn config_write(State(ui): Shared, Json(body): Json<Text>) -> Reply {
     Config::parse(&body.text)?;
     vault::atomic_write(&ui.home.config(), body.text.as_bytes())?;
+    crate::agents::refresh_skills(&ui.home);
     Ok(Json(json!({"saved": true})))
 }
 

@@ -50,7 +50,7 @@ export default function App() {
 
   // Everything else is small and local: load it now so no page waits later.
   useEffect(() => {
-    ["/skills", "/catalog", "/activity", "/keys", "/config"].forEach(prefetch);
+    ["/skills", "/catalog", "/activity", "/keys", "/config", "/settings"].forEach(prefetch);
     const idle = window.requestIdleCallback ?? ((f: () => void) => setTimeout(f, 300));
     idle(preloadEditor);
   }, []);
