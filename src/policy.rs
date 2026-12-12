@@ -72,18 +72,38 @@ const WRITE: &[&str] = &[
 ];
 
 pub fn decide(server: &Server, tool: &Tool) -> Decision {
-    let name = tool.name.as_ref();
-    let hits = |patterns: &[String]| patterns.iter().any(|p| glob(p, name));
-    if hits(&server.deny) {
-        return Decision::Deny;
+    match ruled(server, tool.name.as_ref()) {
+        Some((decision, _)) => decision,
+        None => automatic(tool),
     }
-    if hits(&server.confirm) {
-        return Decision::Confirm;
-    }
-    if hits(&server.allow) {
-        return Decision::Allow;
-    }
+}
 
+/// What the config says about this tool, and whether it names it exactly. A tool's own
+/// name beats a pattern, so one tool can be set apart from `send_*`; then deny > confirm >
+/// allow.
+pub fn ruled(server: &Server, name: &str) -> Option<(Decision, bool)> {
+    let lists = [
+        (Decision::Deny, &server.deny),
+        (Decision::Confirm, &server.confirm),
+        (Decision::Allow, &server.allow),
+    ];
+    for exact in [true, false] {
+        for (decision, patterns) in lists {
+            let hit = |p: &String| match exact {
+                true => p == name,
+                false => p.contains('*') && glob(p, name),
+            };
+            if patterns.iter().any(hit) {
+                return Some((decision, exact));
+            }
+        }
+    }
+    None
+}
+
+/// Without rules: only clearly read-only tools run freely.
+pub fn automatic(tool: &Tool) -> Decision {
+    let name = tool.name.as_ref();
     let words = words(name);
     let has = |set: &[&str]| words.iter().any(|w| set.contains(&w.as_str()));
     let hint = tool.annotations.as_ref().and_then(|a| a.read_only_hint);
@@ -209,6 +229,22 @@ mod tests {
         assert_eq!(decide(&s, &tool("create_task")), Decision::Allow);
         assert_eq!(decide(&s, &tool("create_event")), Decision::Confirm);
         assert_eq!(decide(&s, &tool("bulk_delete_tasks")), Decision::Deny);
+    }
+
+    #[test]
+    fn a_tool_named_exactly_beats_a_pattern() {
+        let s = Server {
+            allow: vec!["delete_draft".into()],
+            deny: vec!["delete_*".into(), "send_email".into()],
+            confirm: vec!["send_*".into()],
+            ..Default::default()
+        };
+        assert_eq!(decide(&s, &tool("delete_draft")), Decision::Allow);
+        assert_eq!(decide(&s, &tool("delete_thread")), Decision::Deny);
+        assert_eq!(decide(&s, &tool("send_email")), Decision::Deny);
+        assert_eq!(decide(&s, &tool("send_reply")), Decision::Confirm);
+        assert_eq!(ruled(&s, "delete_draft"), Some((Decision::Allow, true)));
+        assert_eq!(ruled(&s, "get_thing"), None);
     }
 
     #[test]

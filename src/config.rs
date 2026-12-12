@@ -19,6 +19,8 @@ pub struct Config {
     pub exit_minutes: u64,
     /// What happens when a tool needs confirmation.
     pub confirm: ConfirmMode,
+    /// When agents should reach for gw.
+    pub use_when: UseWhen,
     /// Extra folders searched first for server commands.
     pub path: Vec<String>,
     pub servers: BTreeMap<String, Server>,
@@ -30,6 +32,7 @@ impl Default for Config {
             idle_minutes: 10,
             exit_minutes: 15,
             confirm: ConfirmMode::Dialog,
+            use_when: UseWhen::Asked,
             path: Vec::new(),
             servers: BTreeMap::new(),
         }
@@ -45,6 +48,24 @@ pub enum ConfirmMode {
     Deny,
     /// Never ask.
     Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum UseWhen {
+    /// Only when the person's message says gw or the gateway.
+    Asked,
+    /// Whenever a request needs one of the person's apps.
+    Relevant,
+}
+
+impl UseWhen {
+    pub fn name(self) -> &'static str {
+        match self {
+            UseWhen::Asked => "asked",
+            UseWhen::Relevant => "relevant",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -72,7 +93,8 @@ pub struct Server {
     /// Only for services that need more than plain browser sign-in.
     pub oauth: Option<Oauth>,
 
-    // Rules: tool name patterns (`*` allowed). deny > confirm > allow > automatic.
+    // Rules: tool names or patterns (`*` allowed). A tool's exact name beats a pattern;
+    // then deny > confirm > allow > automatic.
     pub allow: Vec<String>,
     pub confirm: Vec<String>,
     pub deny: Vec<String>,
@@ -256,6 +278,21 @@ pub fn edit(
     let text = doc.to_string();
     Config::parse(&text)?;
     crate::vault::atomic_write(&path, text.as_bytes())
+}
+
+/// Set `use_when`.
+pub fn set_use_when(home: &GwHome, when: UseWhen) -> Result<()> {
+    edit(home, |doc| {
+        let new = !doc.contains_key("use_when");
+        doc.insert("use_when", toml_edit::value(when.name()));
+        if new && let Some(mut key) = doc.key_mut("use_when") {
+            key.leaf_decor_mut().set_prefix(
+                "\n# When agents use gw: \"asked\" only when your message says gw or the gateway,\n\
+                 # \"relevant\" whenever a request needs one of your apps.\n",
+            );
+        }
+        Ok(())
+    })
 }
 
 /// Add or replace `[servers.<id>]`.

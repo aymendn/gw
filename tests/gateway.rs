@@ -217,7 +217,15 @@ fn lazy_start_search_and_stop() {
             "gw_call"
         ]
     );
-    assert!(!listed.to_string().contains("fake"));
+    // The apps are named, so agents know what's there; their tools stay behind gw.
+    assert!(
+        listed["tools"][0]["description"]
+            .as_str()
+            .unwrap()
+            .contains("fake")
+    );
+    assert!(!listed.to_string().contains("get_info"));
+    assert!(!listed.to_string().contains("delete_everything"));
     assert!(
         listed.to_string().len() < 2500,
         "{}",

@@ -56,6 +56,10 @@ enum Command {
         /// Don't touch any AI agent's settings
         #[arg(long)]
         no_agents: bool,
+        /// When agents use gw: only when you say gw (`asked`), or whenever a request
+        /// needs one of your apps (`relevant`). Asked the first time if not given.
+        #[arg(long, value_enum)]
+        use_when: Option<config::UseWhen>,
     },
     /// List or search the apps you can add by name
     Apps { query: Vec<String> },
@@ -167,7 +171,10 @@ fn run(cli: Cli) -> Result<()> {
             | Command::Secret(SecretCmd::Get { .. })
     );
     let res = match cli.command {
-        Command::Setup { no_agents } => manage::setup(&home, !no_agents),
+        Command::Setup {
+            no_agents,
+            use_when,
+        } => manage::setup(&home, !no_agents, use_when),
         Command::Apps { query } => manage::list_apps(&home, &query.join(" ")),
         Command::Add(args) => rt()?.block_on(manage::add(&home, args)),
         Command::Remove { server } => manage::remove(&home, &server),

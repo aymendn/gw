@@ -5,8 +5,9 @@ MCP server). You set it up and run it for them; they only approve, sign in and p
 
 ## Rules
 
-1. **Use gw only when the user mentions gw or the gateway.** Otherwise don't call it or
-   bring it up.
+1. **Use gw when the user set it to.** Its MCP instructions say which: by default only when
+   the user mentions gw or the gateway (`use_when = "asked"`), or whenever a request needs
+   one of their apps (`use_when = "relevant"`).
 2. **Secrets never pass through you.** Don't ask for keys or passwords in chat, don't read
    them, don't put them in commands or files. Never open `~/.gw/secrets.json` or
    `~/.gw/backups/`, and never change them. gw asks the user itself,
@@ -19,13 +20,14 @@ MCP server). You set it up and run it for them; they only approve, sign in and p
 
 ## Set up gw ("set up gw for me")
 
-1. Run `gw setup`.
+1. Ask whether agents should use gw only when they say "gw", or whenever a request needs
+   one of their apps. Run `gw setup --use-when asked` or `gw setup --use-when relevant`.
 2. Ask which apps they want. `gw apps` lists the ones that work by name; `gw apps mail`
    searches.
 3. Add them one at a time (next section).
 4. Run `gw status`. Fix anything marked `!`.
-5. Say how to use it: start a message with `gw:`, as in "gw: what's on my list today?".
-   Other open agents need a restart to see gw.
+5. Say how to use it: with `asked`, start a message with `gw:`, as in "gw: what's on my
+   list today?"; with `relevant`, just ask. Other open agents need a restart to see gw.
 
 ## Add an app
 

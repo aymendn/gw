@@ -1,5 +1,6 @@
 //! The MCP server clients see: five small tools, whatever is behind them.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -14,7 +15,7 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, RoleServer};
 use serde_json::{Value, json};
 
-use crate::config::{Config, ConfirmMode};
+use crate::config::{Config, ConfirmMode, UseWhen};
 use crate::downstream::Manager;
 use crate::home::GwHome;
 use crate::human::{self, Answer};
@@ -23,10 +24,51 @@ use crate::policy::{self, Decision};
 use crate::vault::Vault;
 use crate::{accounts, audit, catalog, skills};
 
-const INSTRUCTIONS: &str = "gw is the user's private gateway to their personal services. \
-Use its tools ONLY when the user's latest message starts with `gw` or `gw:`, or asks for gw or \
-the gateway; otherwise never call or mention them. When asked: gw_skills, then gw_skill for the \
-service involved, then gw_search and gw_call. To add or fix a service, run `gw guide` in a shell.";
+/// The person's apps in a few words: `Gmail (work, school), Notion`. Agents see this
+/// before they call anything, so it stays short: no tools, no skills.
+fn apps_line(config: &Config) -> String {
+    let mut shown: Vec<&str> = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    for (id, _) in config.enabled() {
+        let app = accounts::app_of(id);
+        if shown.contains(&app) {
+            continue;
+        }
+        shown.push(app);
+        let title = catalog::of(id).map_or(app.to_owned(), |a| a.app.title.clone());
+        let list = accounts::of(config, app);
+        if list.len() < 2 {
+            out.push(title);
+            continue;
+        }
+        let names: Vec<&str> = list
+            .iter()
+            .map(|a| config.servers[*a].alias.as_deref().unwrap_or(a))
+            .collect();
+        out.push(format!("{title} ({})", names.join(", ")));
+    }
+    match out.is_empty() {
+        true => "none connected yet".into(),
+        false => out.join(", "),
+    }
+}
+
+fn instructions(config: &Config) -> String {
+    let apps = apps_line(config);
+    let how = "gw_skill opens an app (the user's notes and its skills), then gw_search and \
+gw_call. To add or fix an app, run `gw guide` in a shell.";
+    match config.use_when {
+        UseWhen::Asked => format!(
+            "gw is the user's private gateway to their apps: {apps}. Use its tools ONLY when the \
+user's latest message starts with `gw` or `gw:`, or asks for gw or the gateway; otherwise never \
+call or mention them. When asked: {how}"
+        ),
+        UseWhen::Relevant => format!(
+            "gw is the user's gateway to their apps: {apps}. Use it whenever a request needs one \
+of them: {how}"
+        ),
+    }
+}
 
 #[derive(Clone)]
 pub struct Gateway {
@@ -36,45 +78,55 @@ pub struct Gateway {
     introduced: Arc<Mutex<HashSet<String>>>,
 }
 
-fn tools() -> Vec<Tool> {
-    let tool = |name: &'static str, description: &'static str, schema: Value, read_only: bool| {
-        let Value::Object(schema) = schema else {
-            unreachable!()
+fn tools(config: &Config) -> Vec<Tool> {
+    let tool =
+        |name: &'static str, description: Cow<'static, str>, schema: Value, read_only: bool| {
+            let Value::Object(schema) = schema else {
+                unreachable!()
+            };
+            let mut t = Tool::new(name, description, schema);
+            t.annotations = Some(ToolAnnotations::new().read_only(read_only));
+            t
         };
-        let mut t = Tool::new(name, description, schema);
-        t.annotations = Some(ToolAnnotations::new().read_only(read_only));
-        t
-    };
     let text = json!({"type": "string"});
     let account = json!({"type": "string", "description": "Which account, when the app has several: its alias or id. Leave out for the default."});
+    let apps = apps_line(config);
+    let skills = match config.use_when {
+        UseWhen::Asked => {
+            format!("Only when the user asks for gw. Lists their apps ({apps}) and general skills.")
+        }
+        UseWhen::Relevant => format!(
+            "Lists the user's apps ({apps}) and general skills. Start here when a request needs one."
+        ),
+    };
     vec![
         tool(
             "gw_skills",
-            "Only when the user asks for gw. List connected apps and general skills.",
+            skills.into(),
             json!({"type": "object", "properties": {}}),
             true,
         ),
         tool(
             "gw_skill",
-            "Open an app (`notion`) before using it: the user's notes and its skills. Or read a skill (`notion/meeting-prep`).",
+            "Open an app (`notion`) before using it: the user's notes and its skills. Or read a skill (`notion/meeting-prep`).".into(),
             json!({"type": "object", "properties": {"name": text}, "required": ["name"]}),
             true,
         ),
         tool(
             "gw_search",
-            "Find tools by keywords. Returns ids like `service.tool`. With only `service`, lists its tools.",
+            "Find tools by keywords. Returns ids like `service.tool`. With only `service`, lists its tools.".into(),
             json!({"type": "object", "properties": {"query": text, "service": text}}),
             true,
         ),
         tool(
             "gw_describe",
-            "Get a tool's description and argument schema.",
+            "Get a tool's description and argument schema.".into(),
             json!({"type": "object", "properties": {"tool": text, "account": account}, "required": ["tool"]}),
             true,
         ),
         tool(
             "gw_call",
-            "Call a tool. The user may be asked to approve it on screen; if they decline, stop.",
+            "Call a tool. The user may be asked to approve it on screen; if they decline, stop.".into(),
             json!({"type": "object", "properties": {
                 "tool": {"type": "string", "description": "service.tool"},
                 "account": account,
@@ -89,7 +141,7 @@ impl ServerHandler for Gateway {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("gw", env!("CARGO_PKG_VERSION")))
-            .with_instructions(INSTRUCTIONS)
+            .with_instructions(instructions(&Config::load(&self.home).unwrap_or_default()))
     }
 
     async fn list_tools(
@@ -97,7 +149,8 @@ impl ServerHandler for Gateway {
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(tools()))
+        let config = Config::load(&self.home).unwrap_or_default();
+        Ok(ListToolsResult::with_all_items(tools(&config)))
     }
 
     async fn call_tool(
@@ -576,5 +629,46 @@ impl Gateway {
         let mut result = self.manager.call(config, &id, &tool.name, args).await?;
         result.content.extend(self.introduce(config, &id));
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(extra: &str) -> Config {
+        Config::parse(&format!(
+            "{extra}
+[servers.gmail]
+url = \"https://a.example/mcp\"
+alias = \"work\"
+default = true
+[servers.gmail-school]
+url = \"https://b.example/mcp\"
+alias = \"school\"
+[servers.notion]
+url = \"https://c.example/mcp\"
+[servers.old]
+url = \"https://d.example/mcp\"
+enabled = false
+"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn agents_see_the_apps_but_not_their_tools() {
+        let c = config("");
+        assert_eq!(apps_line(&c), "Gmail (work, school), Notion");
+        let asked = instructions(&c);
+        assert!(asked.contains("Gmail (work, school), Notion."), "{asked}");
+        assert!(asked.contains("ONLY when"));
+        let relevant = instructions(&config("use_when = \"relevant\""));
+        assert!(
+            relevant.contains("whenever a request needs one"),
+            "{relevant}"
+        );
+        assert!(!relevant.contains("ONLY"));
+        assert_eq!(apps_line(&Config::default()), "none connected yet");
     }
 }

@@ -1,6 +1,10 @@
 # gw config. Add apps with `gw add`; edits here apply right away.
 # Secrets never go in this file: only `secret:<name>`, stored with `gw secret set <name>`.
 
+# When agents use gw: "asked" only when your message says gw or the gateway,
+# "relevant" whenever a request needs one of your apps.
+use_when = "asked"
+
 # Stop a server after this long unused.
 idle_minutes = 10
 

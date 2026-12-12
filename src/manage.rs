@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::catalog;
-use crate::config::{self, Auth, Config, Server};
+use crate::config::{self, Auth, Config, Server, UseWhen};
 use crate::downstream::{self, NeedsSignIn, Stderr};
 use crate::home::GwHome;
 use crate::index::Index;
@@ -31,11 +31,23 @@ pub fn runtime() -> Result<tokio::runtime::Runtime> {
 }
 
 /// Create gw's folder and secrets file, and connect the AI agents. Safe to run again.
-pub fn setup(home: &GwHome, with_agents: bool) -> Result<()> {
+pub fn setup(home: &GwHome, with_agents: bool, use_when: Option<UseWhen>) -> Result<()> {
     home.ensure()?;
     fs::create_dir_all(home.skills())?;
-    if !home.config().exists() {
+    let first = !home.config().exists();
+    if first {
         config::edit(home, |_| Ok(()))?;
+    }
+    let use_when = match use_when {
+        Some(when) => Some(when),
+        None if first => ask_use_when(),
+        None => None,
+    };
+    if let Some(when) = use_when {
+        config::set_use_when(home, when)?;
+    }
+    if first || use_when.is_some() {
+        println!("{}", use_when_line(Config::load(home)?.use_when));
     }
     if Vault::exists(home) {
         Vault::open(home)?;
@@ -56,6 +68,36 @@ pub fn setup(home: &GwHome, with_agents: bool) -> Result<()> {
     }
     println!("Next: `gw add <app>`. See what there is with `gw apps`.");
     Ok(())
+}
+
+/// Asked once, at the very first setup, when someone is at the terminal.
+fn ask_use_when() -> Option<UseWhen> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        return None;
+    }
+    println!("When should your agents use gw?");
+    println!("  1. Only when you say so: \"gw: what's on my list?\" (default)");
+    println!("  2. Whenever a request needs one of your apps");
+    print!("1 or 2: ");
+    std::io::stdout().flush().ok()?;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line).ok()?;
+    Some(match line.trim() {
+        "2" => UseWhen::Relevant,
+        _ => UseWhen::Asked,
+    })
+}
+
+pub fn use_when_line(when: UseWhen) -> &'static str {
+    match when {
+        UseWhen::Asked => {
+            "Agents use gw only when you say \"gw\". To change: `gw setup --use-when relevant`."
+        }
+        UseWhen::Relevant => {
+            "Agents use gw whenever a request needs one of your apps. To change: `gw setup --use-when asked`."
+        }
+    }
 }
 
 /// The secrets, once gw is set up.

@@ -69,7 +69,7 @@ export async function prefetch(path: string) {
   try { cache.set(path, await api(path)); bump(); } catch { /* it loads when shown */ }
 }
 
-export function setCached(path: string, value: unknown) { cache.set(path, value); }
+export function setCached(path: string, value: unknown) { cache.set(path, value); bump(); }
 
 /** Refresh everything shown. */
 export async function refreshAll() {
@@ -83,13 +83,16 @@ export type AppRow = {
   id: string; app: string; accounts: number; alias: string | null; default: boolean; title: string | null; about: string | null; enabled: boolean; running: boolean;
   state: string; tools: number | null; skills: number; problem: string | null;
 };
-export type State = { service: string; notices: string[]; apps: AppRow[] };
+export type UseWhen = "asked" | "relevant";
+export type State = { service: string; notices: string[]; apps: AppRow[]; use_when: UseWhen };
 export type CatalogApp = { name: string; title: string; about: string; tags: string; added: boolean };
 export type SkillItem = { name: string; about: string };
 export type SkillApp = { app: string; title: string | null; notes: boolean; skills: SkillItem[]; offered: SkillItem[]; missing: string[] };
 export type Skills = { apps: SkillApp[]; general: SkillItem[] };
 export type Entry = { at: number; client: string; tool: string; args: string[]; result: string; ms: number };
-export type Tool = { name: string; about: string; rule: "free" | "asks" | "blocked" };
+export type Rule = "free" | "asks" | "blocked";
+/** `by`: who set the rule (this tool by name, or a pattern); `auto`: what it is without rules. */
+export type Tool = { name: string; about: string; rule: Rule; by: "you" | "pattern" | null; auto: Rule };
 export type AppDetail = { allow: string[]; confirm: string[]; deny: string[]; source: string; local: boolean; tools: Tool[]; calls: Entry[] };
 export type Job = { cmd: string; output: string; done: boolean; ok: boolean };
 

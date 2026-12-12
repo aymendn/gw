@@ -91,6 +91,8 @@ pub async fn run(home: &GwHome, port: u16, open: bool) -> Result<()> {
         )
         .route("/app", get(app_detail))
         .route("/server", axum::routing::patch(server_update))
+        .route("/tool", axum::routing::patch(tool_rule))
+        .route("/settings", axum::routing::patch(settings_update))
         .route("/activity", get(activity))
         .route("/keys", get(keys))
         .route("/config", get(config_read).put(config_write))
@@ -223,6 +225,7 @@ async fn state(State(ui): Shared) -> Reply {
             "service": overview.service,
             "notices": manage::notices(&home),
             "apps": apps,
+            "use_when": config.use_when.name(),
         })))
     })
     .await
@@ -442,14 +445,14 @@ async fn app_detail(State(ui): Shared, Query(q): Query<Named>) -> Reply {
                 tools
                     .iter()
                     .map(|t| {
-                        let rule = match policy::decide(server, t) {
-                            policy::Decision::Allow => "free",
-                            policy::Decision::Confirm => "asks",
-                            policy::Decision::Deny => "blocked",
-                        };
+                        let ruled = policy::ruled(server, &t.name);
+                        let rule = rule_name(policy::decide(server, t));
+                        // Who set it: you (this tool by name), a pattern, or nobody.
+                        let by = ruled.map(|(_, exact)| if exact { "you" } else { "pattern" });
+                        let auto = rule_name(policy::automatic(t));
                         let about = t.description.as_deref().unwrap_or("");
                         let about = about.split(['\n', '.']).next().unwrap_or("").trim();
-                        json!({"name": t.name, "about": about, "rule": rule})
+                        json!({"name": t.name, "about": about, "rule": rule, "by": by, "auto": auto})
                     })
                     .collect()
             })
@@ -477,6 +480,94 @@ async fn app_detail(State(ui): Shared, Query(q): Query<Named>) -> Reply {
             "tools": tools,
             "calls": calls,
         })))
+    })
+    .await
+}
+
+fn rule_name(decision: policy::Decision) -> &'static str {
+    match decision {
+        policy::Decision::Allow => "free",
+        policy::Decision::Confirm => "asks",
+        policy::Decision::Deny => "blocked",
+    }
+}
+
+#[derive(Deserialize)]
+struct ToolRule {
+    id: String,
+    tool: String,
+    /// `free`, `asks` or `blocked`.
+    rule: String,
+}
+
+/// One tool's rule, by its name. Back to automatic when that's what it would be anyway.
+async fn tool_rule(State(ui): Shared, Json(change): Json<ToolRule>) -> Reply {
+    let home = ui.home.clone();
+    blocking(move || {
+        let key = match change.rule.as_str() {
+            "free" => "allow",
+            "asks" => "confirm",
+            "blocked" => "deny",
+            other => anyhow::bail!("unknown rule {other}"),
+        };
+        let config = Config::load(&home)?;
+        let server = config
+            .servers
+            .get(&change.id)
+            .with_context(|| format!("no app called {}", change.id))?;
+        let tool = Index::load(&home)
+            .servers
+            .get(&change.id)
+            .and_then(|tools| tools.iter().find(|t| *t.name == *change.tool).cloned())
+            .with_context(|| format!("{} has no tool called {}", change.id, change.tool))?;
+        // What it would be without its own entry.
+        let mut without = server.clone();
+        for list in [&mut without.allow, &mut without.confirm, &mut without.deny] {
+            list.retain(|p| *p != change.tool);
+        }
+        let needed = rule_name(policy::decide(&without, &tool)) != change.rule;
+        config::edit(&home, |doc| {
+            let server = doc
+                .get_mut("servers")
+                .and_then(|s| s.get_mut(&change.id))
+                .and_then(|s| s.as_table_like_mut())
+                .context("that app isn't in config.toml")?;
+            for list in ["allow", "confirm", "deny"] {
+                let Some(items) = server.get_mut(list).and_then(|v| v.as_array_mut()) else {
+                    continue;
+                };
+                items.retain(|v| v.as_str() != Some(change.tool.as_str()));
+                if items.is_empty() {
+                    server.remove(list);
+                }
+            }
+            if needed {
+                let items = server
+                    .entry(key)
+                    .or_insert(toml_edit::value(toml_edit::Array::new()))
+                    .as_array_mut()
+                    .with_context(|| format!("`{key}` isn't a list"))?;
+                items.push(change.tool.as_str());
+            }
+            Ok(())
+        })?;
+        Ok(Json(json!({"ok": true})))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct Settings {
+    use_when: Option<config::UseWhen>,
+}
+
+async fn settings_update(State(ui): Shared, Json(change): Json<Settings>) -> Reply {
+    let home = ui.home.clone();
+    blocking(move || {
+        if let Some(when) = change.use_when {
+            config::set_use_when(&home, when)?;
+        }
+        Ok(Json(json!({"ok": true})))
     })
     .await
 }

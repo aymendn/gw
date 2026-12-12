@@ -9,6 +9,7 @@ const TOP = [
   opt("idle_minutes", "stop an app after this long unused"),
   opt("exit_minutes", "stop gw after this long with no agents"),
   opt("confirm", '"dialog", "deny" or "off"'),
+  opt("use_when", '"asked" (you say gw) or "relevant" (whenever it fits)'),
   opt("path", "extra folders to find commands in"),
 ];
 
@@ -90,6 +91,7 @@ export function tomlCompletions(known: () => Known) {
       if (!word || (word.from === word.to && !context.explicit)) return null;
       const values: Record<string, Completion[]> = {
         confirm: table === "" ? ["dialog", "deny", "off"].map((v) => ({ label: `"${v}"`, type: "enum" })) : [],
+        use_when: table === "" ? ["asked", "relevant"].map((v) => ({ label: `"${v}"`, type: "enum" })) : [],
         default: [{ label: "true", type: "keyword" }, { label: "false", type: "keyword" }],
         enabled: [{ label: "true", type: "keyword" }, { label: "false", type: "keyword" }],
       };
