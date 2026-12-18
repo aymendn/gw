@@ -2,28 +2,28 @@
 class Gw < Formula
   desc "All your apps for every AI agent, behind one small gateway"
   homepage "https://github.com/aymendn/gw"
-  version "0.3.0"
+  version "0.3.1"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/aymendn/gw/releases/download/v0.3.0/gw-aarch64-apple-darwin.tar.gz"
-      sha256 "f57425eadb04ad8f249d954ca9cc7f80f58d0becfd4a4723503bc3e077f22030"
+      url "https://github.com/aymendn/gw/releases/download/v0.3.1/gw-aarch64-apple-darwin.tar.gz"
+      sha256 "db61f88cd7df89fcf7b7a2cebfd192e8c139c185448d898006d2217b62680de2"
     end
     on_intel do
-      url "https://github.com/aymendn/gw/releases/download/v0.3.0/gw-x86_64-apple-darwin.tar.gz"
-      sha256 "f75d6cbef20375c84f8d4dfd4130cf1be3c1f16208bf633c5eb549a1b3333c86"
+      url "https://github.com/aymendn/gw/releases/download/v0.3.1/gw-x86_64-apple-darwin.tar.gz"
+      sha256 "beb455b327b3927530d1b95f7d69ea0431a04e5941b9cb85db752936699eac5e"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/aymendn/gw/releases/download/v0.3.0/gw-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "4d089e2f2a92466ef3d33d5c47680695f52de0e7dfa2957609446903e344f4e9"
+      url "https://github.com/aymendn/gw/releases/download/v0.3.1/gw-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "aae2afb10f1c6662ff0518dd3b4989176f345b1043c26a95aa460942d07b7bd7"
     end
     on_intel do
-      url "https://github.com/aymendn/gw/releases/download/v0.3.0/gw-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "71685d4fcd3c23e059d4e0c360168f6d267c3eca8773ee5053ddbf90242619b1"
+      url "https://github.com/aymendn/gw/releases/download/v0.3.1/gw-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "745764b83f9c8088563c9bbb1715d758fd0abb7ec98ae9d797f85f47caa7e11f"
     end
   end
 
