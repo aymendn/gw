@@ -187,6 +187,10 @@ mod tests {
             fs::read_to_string(dir.path().join("data-version")).unwrap(),
             expected
         );
-        assert!(dir.path().join("backups/migration-1-to-2/config.toml").exists());
+        assert!(
+            dir.path()
+                .join("backups/migration-1-to-2/config.toml")
+                .exists()
+        );
     }
 }

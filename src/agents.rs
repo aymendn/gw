@@ -911,7 +911,9 @@ fn refresh_skills_at(home: &Path, gw: &str, gw_root: &Path, config: &Config, app
             continue;
         }
         let file = agent.skills.join("gw/SKILL.md");
-        if matches!(ours(&file), Ok(true)) && fs::read_to_string(&file).ok().as_deref() != Some(desired.as_str()) {
+        if matches!(ours(&file), Ok(true))
+            && fs::read_to_string(&file).ok().as_deref() != Some(desired.as_str())
+        {
             let _ = fs::write(&file, &desired);
         }
     }
@@ -951,9 +953,9 @@ fn is_dev_binary(path: &Path) -> bool {
         .components()
         .filter_map(|c| c.as_os_str().to_str())
         .collect();
-    parts.windows(2).any(|w| {
-        w[0] == "target" && matches!(w[1], "debug" | "release" | "tmp" | "deps")
-    })
+    parts
+        .windows(2)
+        .any(|w| w[0] == "target" && matches!(w[1], "debug" | "release" | "tmp" | "deps"))
 }
 
 fn heal_on_startup_at(
@@ -1923,17 +1925,13 @@ args = ["mcp-fs", "--ro"]
         state.mark_disconnected("pi");
 
         // Running from a dev binary must NOT overwrite binary paths or auto-connect.
-        heal_on_startup_at(
-            home,
-            "/repo/target/debug/gw",
-            &gw_root,
-            &cfg,
-            apps,
-            &state,
-        );
+        heal_on_startup_at(home, "/repo/target/debug/gw", &gw_root, &cfg, apps, &state);
         let claude_json_dev: Value =
             serde_json::from_str(&fs::read_to_string(home.join(".claude.json")).unwrap()).unwrap();
-        assert_eq!(claude_json_dev["mcpServers"]["gw"]["command"], "/old/bin/gw");
+        assert_eq!(
+            claude_json_dev["mcpServers"]["gw"]["command"],
+            "/old/bin/gw"
+        );
         assert!(!home.join(".cursor/mcp.json").exists());
 
         // Now run with a real installed binary path.
@@ -1943,10 +1941,9 @@ args = ["mcp-fs", "--ro"]
         let claude_json: Value =
             serde_json::from_str(&fs::read_to_string(home.join(".claude.json")).unwrap()).unwrap();
         assert_eq!(claude_json["mcpServers"]["gw"]["command"], "/opt/bin/gw");
-        let claude_settings: Value = serde_json::from_str(
-            &fs::read_to_string(home.join(".claude/settings.json")).unwrap(),
-        )
-        .unwrap();
+        let claude_settings: Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
+                .unwrap();
         assert!(
             claude_settings["permissions"]["deny"]
                 .as_array()
