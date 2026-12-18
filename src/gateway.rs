@@ -1,7 +1,7 @@
 //! The MCP server clients see: five small tools, whatever is behind them.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -32,7 +32,47 @@ use crate::vault::Vault;
 use crate::{accounts, audit, catalog, login, skills, trust};
 
 const MAX_BATCH_CALLS: usize = 50;
+const SESSION_GRANT_TTL: Duration = Duration::from_secs(900);
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+type SessionGrantKey = (String, String, String, String);
+
+#[derive(Default)]
+struct SessionGrants {
+    entries: HashMap<SessionGrantKey, Instant>,
+}
+
+impl SessionGrants {
+    fn grant(&mut self, key: SessionGrantKey, now: Instant) {
+        self.prune(now);
+        self.entries.insert(key, now + SESSION_GRANT_TTL);
+    }
+
+    fn is_valid(&mut self, key: &SessionGrantKey, now: Instant) -> bool {
+        self.prune(now);
+        self.entries.get(key).is_some_and(|&exp| now < exp)
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.entries.retain(|_, exp| now < *exp);
+    }
+}
+
+fn session_grant_key(
+    client: &str,
+    server_id: &str,
+    tool_name: &str,
+    args: &JsonObject,
+) -> SessionGrantKey {
+    let mut keys: Vec<&str> = args.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    (
+        client.to_owned(),
+        server_id.to_owned(),
+        tool_name.to_owned(),
+        keys.join(","),
+    )
+}
 
 /// A tool that is blocked, reported to agents as missing.
 #[derive(Debug)]
@@ -464,6 +504,8 @@ pub struct Gateway {
     introduced: Arc<Mutex<HashSet<String>>>,
     /// Per-client taint state shared across connections to this service.
     taint: Arc<TaintTracker>,
+    /// In-memory 15-minute session approval grants shared across connections.
+    session_grants: Arc<Mutex<SessionGrants>>,
 }
 
 #[cfg(test)]
@@ -607,7 +649,7 @@ fn text(s: impl Into<String>) -> CallToolResult {
 /// Ask the person at this machine or, where there is no screen, through their AI client.
 async fn ask(question: String, context: &RequestContext<RoleServer>) -> Answer {
     let shown = question.clone();
-    let answer = tokio::task::spawn_blocking(move || human::approve(&shown)).await;
+    let answer = tokio::task::spawn_blocking(move || human::approve_with_session(&shown)).await;
     let answer = answer.unwrap_or(Answer::Unavailable);
     let client_can_ask = context
         .client_capabilities()
@@ -615,7 +657,10 @@ async fn ask(question: String, context: &RequestContext<RoleServer>) -> Answer {
     if answer != Answer::Unavailable || !client_can_ask {
         return answer;
     }
-    let Ok(schema) = ElicitationSchema::builder().build() else {
+    let Ok(schema) = ElicitationSchema::builder()
+        .optional_bool("allow_for_session", false)
+        .build()
+    else {
         return answer;
     };
     let request = ElicitRequestParams::FormElicitationParams {
@@ -623,13 +668,20 @@ async fn ask(question: String, context: &RequestContext<RoleServer>) -> Answer {
         message: question,
         requested_schema: schema,
     };
-    match context
-        .peer
-        .create_elicitation(request)
-        .await
-        .map(|r| r.action)
-    {
-        Ok(ElicitationAction::Accept) => Answer::Approved,
+    match context.peer.create_elicitation(request).await {
+        Ok(result) if result.action == ElicitationAction::Accept => {
+            let for_session = result
+                .content
+                .as_ref()
+                .and_then(|v| v.get("allow_for_session"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if for_session {
+                Answer::ApprovedForSession
+            } else {
+                Answer::Approved
+            }
+        }
         Ok(_) => Answer::Declined,
         Err(_) => Answer::Unavailable,
     }
@@ -717,6 +769,7 @@ impl Gateway {
             manager,
             introduced: Arc::default(),
             taint: Arc::new(TaintTracker::new()),
+            session_grants: Arc::default(),
         }
     }
 
@@ -727,6 +780,7 @@ impl Gateway {
             manager: self.manager.clone(),
             introduced: Arc::default(),
             taint: self.taint.clone(),
+            session_grants: self.session_grants.clone(),
         }
     }
 
@@ -1656,13 +1710,27 @@ impl Gateway {
             }
         };
 
-        // 3. Policy evaluation (hook point for argument-scoped policies).
-        let mut decision = policy::decide_for_client(config.confirm, server, &tool, Some(client));
+        // 3. Policy evaluation (argument-scoped rules, falling back to tool/client policy).
+        let eval = policy::decide_with_args(config.confirm, server, &tool, &args, Some(client));
+        let mut decision = eval.decision;
         let is_read = is_read_only(&tool);
+        let session_tainted = self.is_session_tainted(config, client);
 
-        // 4. Taint escalation for write tools when the session recently read untrusted data.
+        // 4. 15-minute session grant check (NEVER bypasses confirmation when session is tainted).
+        if decision == Decision::Confirm && !session_tainted {
+            let key = session_grant_key(client, &server_id, tool.name.as_ref(), &args);
+            let mut grants = self
+                .session_grants
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if grants.is_valid(&key, Instant::now()) {
+                decision = Decision::Allow;
+            }
+        }
+
+        // 5. Taint escalation for write tools when the session recently read untrusted data.
         let mut reason = None;
-        if !is_read && decision == Decision::Allow && self.is_session_tainted(config, client) {
+        if !is_read && decision == Decision::Allow && session_tainted {
             decision = Decision::Confirm;
             reason = Some(firewall::TAINT_CONFIRM_REASON.to_owned());
         }
@@ -1844,6 +1912,15 @@ impl Gateway {
                 outcome: label.to_owned(),
                 error: message.to_owned(),
             };
+        }
+        if answer == Answer::ApprovedForSession && reason != Some(firewall::TAINT_CONFIRM_REASON) {
+            let key =
+                session_grant_key(client, &call.server_id, call.tool.name.as_ref(), &call.args);
+            let mut grants = self
+                .session_grants
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            grants.grant(key, Instant::now());
         }
         self.dispatch_prepared(config, call, false, client, secrets)
             .await
@@ -2212,7 +2289,7 @@ fn confirmation_question(tool_id: &str, args_pretty: &str, reason: Option<&str>)
 
 fn refusal_for_answer(answer: Answer) -> Option<(&'static str, &'static str)> {
     match answer {
-        Answer::Approved => None,
+        Answer::Approved | Answer::ApprovedForSession => None,
         Answer::Declined => Some((
             "declined",
             "The user declined this call. Stop and ask them what they want.",
@@ -2462,5 +2539,157 @@ url = "https://c.example/mcp"
             "{line}"
         );
         assert!(line.contains("(+1 more via gw_search)"), "{line}");
+    }
+
+    #[test]
+    fn session_grants_respect_ttl_and_arg_key_signature() {
+        let mut grants = SessionGrants::default();
+        let now = Instant::now();
+        let Value::Object(args1) = json!({"b": 1, "a": "x"}) else {
+            unreachable!()
+        };
+        let Value::Object(args2) = json!({"a": "y", "b": 2}) else {
+            unreachable!()
+        };
+        let Value::Object(args_extra) = json!({"a": "y", "b": 2, "c": 3}) else {
+            unreachable!()
+        };
+
+        let key1 = session_grant_key("claude", "gmail", "send_email", &args1);
+        let key2 = session_grant_key("claude", "gmail", "send_email", &args2);
+        let key_extra = session_grant_key("claude", "gmail", "send_email", &args_extra);
+        let key_other_client = session_grant_key("codex", "gmail", "send_email", &args1);
+
+        // Same arg keys in different order produce the same signature.
+        assert_eq!(key1, key2);
+        assert_ne!(key1, key_extra);
+        assert_ne!(key1, key_other_client);
+
+        grants.grant(key1.clone(), now);
+        assert!(grants.is_valid(&key2, now + Duration::from_secs(899)));
+        assert!(!grants.is_valid(&key_extra, now + Duration::from_secs(1)));
+        assert!(!grants.is_valid(&key_other_client, now + Duration::from_secs(1)));
+        // Expires at 900s (15m).
+        assert!(!grants.is_valid(&key2, now + Duration::from_secs(900)));
+    }
+
+    #[tokio::test]
+    async fn pre_call_check_honors_session_grant_unless_tainted() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = GwHome::at(dir.path());
+        let cfg = Config::parse(
+            r#"
+confirm = "dialog"
+[servers.gmail]
+url = "https://a.example/mcp"
+"#,
+        )
+        .unwrap();
+        Index::store(
+            &home,
+            "gmail",
+            vec![Tool::new("send_email", "Send an email", JsonObject::new())],
+            vec![],
+        )
+        .unwrap();
+
+        let gw = Gateway::new(&home, Arc::new(Manager::new(&home)));
+        let Value::Object(args) = json!({"to": "a@example.com", "body": "hi"}) else {
+            unreachable!()
+        };
+
+        // Without grant -> Confirm.
+        let dec = gw
+            .pre_call_check(&cfg, "gmail.send_email", None, args.clone(), "claude", &[])
+            .await;
+        assert!(matches!(dec, PreCallDecision::Confirm { .. }));
+
+        // Record a 15-minute session grant -> Allow.
+        let key = session_grant_key("claude", "gmail", "send_email", &args);
+        gw.session_grants
+            .lock()
+            .unwrap()
+            .grant(key, Instant::now());
+        let dec = gw
+            .pre_call_check(&cfg, "gmail.send_email", None, args.clone(), "claude", &[])
+            .await;
+        assert!(matches!(dec, PreCallDecision::Allow(_)));
+
+        // Different argument keys -> still Confirm.
+        let Value::Object(other_args) = json!({"to": "a@example.com", "body": "hi", "bcc": "x"})
+        else {
+            unreachable!()
+        };
+        let dec = gw
+            .pre_call_check(&cfg, "gmail.send_email", None, other_args, "claude", &[])
+            .await;
+        assert!(matches!(dec, PreCallDecision::Confirm { .. }));
+
+        // CRITICAL SAFETY INVARIANT: once session is tainted, grant NEVER bypasses confirmation.
+        gw.taint.mark_tainted("claude");
+        let dec = gw
+            .pre_call_check(&cfg, "gmail.send_email", None, args, "claude", &[])
+            .await;
+        assert!(matches!(dec, PreCallDecision::Confirm { .. }));
+    }
+
+    #[tokio::test]
+    async fn pre_call_check_enforces_argument_scoped_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = GwHome::at(dir.path());
+        let cfg = Config::parse(
+            r#"
+confirm = "deny"
+[servers.gmail]
+url = "https://a.example/mcp"
+
+[[servers.gmail.rules]]
+tool = "send_email"
+effect = "allow"
+when = { "/to" = { suffix = "@company.com" } }
+
+[[servers.gmail.rules]]
+tool = "send_email"
+effect = "deny"
+when = { "/to" = { eq = "ceo@company.com" } }
+"#,
+        )
+        .unwrap();
+        Index::store(
+            &home,
+            "gmail",
+            vec![Tool::new("send_email", "Send an email", JsonObject::new())],
+            vec![],
+        )
+        .unwrap();
+
+        let gw = Gateway::new(&home, Arc::new(Manager::new(&home)));
+
+        let Value::Object(internal) = json!({"to": "alice@company.com"}) else {
+            unreachable!()
+        };
+        let dec = gw
+            .pre_call_check(&cfg, "gmail.send_email", None, internal, "claude", &[])
+            .await;
+        assert!(matches!(dec, PreCallDecision::Allow(_)));
+
+        let Value::Object(external) = json!({"to": "outsider@evil.com"}) else {
+            unreachable!()
+        };
+        let dec = gw
+            .pre_call_check(&cfg, "gmail.send_email", None, external, "claude", &[])
+            .await;
+        assert!(matches!(dec, PreCallDecision::Confirm { .. }));
+
+        let Value::Object(denied) = json!({"to": "ceo@company.com"}) else {
+            unreachable!()
+        };
+        let dec = gw
+            .pre_call_check(&cfg, "gmail.send_email", None, denied, "claude", &[])
+            .await;
+        assert!(matches!(
+            dec,
+            PreCallDecision::Blocked { outcome, .. } if outcome == "denied"
+        ));
     }
 }

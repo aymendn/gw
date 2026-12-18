@@ -5,15 +5,24 @@
 //! `confirm` mode says what writes do (hidden, ask, or run), and a rule for one tool wins
 //! over that mode. A tool that ends up blocked is hidden: agents can't find or call it.
 
-use rmcp::model::Tool;
+use std::borrow::Cow;
 
-use crate::config::{AgentPolicy, ConfirmMode, Server};
+use rmcp::model::Tool;
+use serde_json::{Map, Value};
+
+use crate::config::{AgentPolicy, ArgPredicate, ConfirmMode, RuleEffect, Server, ToolRule};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
     Allow,
     Confirm,
     Deny,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PolicyEval {
+    pub decision: Decision,
+    pub reason: Option<&'static str>,
 }
 
 const READ: &[&str] = &[
@@ -147,9 +156,14 @@ pub fn is_enabled_for_client(server: &Server, client: Option<&str>) -> bool {
 /// What happens to a call of this tool: the tool's own rule, or else its automatic
 /// kind under the gateway's mode.
 pub fn decide(mode: ConfirmMode, server: &Server, tool: &Tool) -> Decision {
-    match ruled(server, tool.name.as_ref()) {
+    let base = match ruled(server, tool.name.as_ref()) {
         Some((decision, _)) => decision,
         None => default_for(mode, tool),
+    };
+    if base == Decision::Deny && has_non_deny_rule(&server.rules, tool.name.as_ref()) {
+        Decision::Confirm
+    } else {
+        base
     }
 }
 
@@ -164,20 +178,201 @@ pub fn decide_for_client(
         return Decision::Deny;
     }
     if let Some(agent) = agent_policy(server, client) {
-        if let Some((decision, _)) = ruled_lists(
+        let base = if let Some((decision, _)) = ruled_lists(
             &agent.deny,
             &agent.confirm,
             &agent.allow,
             tool.name.as_ref(),
         ) {
-            return decision;
+            decision
+        } else if let Some((decision, _)) = ruled(server, tool.name.as_ref()) {
+            decision
+        } else {
+            default_for(agent.mode.unwrap_or(mode), tool)
+        };
+        if base == Decision::Deny
+            && (has_non_deny_rule(&agent.rules, tool.name.as_ref())
+                || has_non_deny_rule(&server.rules, tool.name.as_ref()))
+        {
+            return Decision::Confirm;
         }
-        if let Some((decision, _)) = ruled(server, tool.name.as_ref()) {
-            return decision;
-        }
-        return default_for(agent.mode.unwrap_or(mode), tool);
+        return base;
     }
     decide(mode, server, tool)
+}
+
+/// Evaluate policy for a concrete tool call with arguments.
+///
+/// Evaluation order:
+/// 1. Disabled server/agent -> `Deny`.
+/// 2. Matching argument-scoped `rules` (agent-specific rules first, then server rules).
+///    Exact tool name matches beat glob matches; within the same specificity,
+///    `Deny` > `Confirm` > `Allow`.
+/// 3. Fallback to [`decide_for_client`].
+pub fn decide_with_args(
+    mode: ConfirmMode,
+    server: &Server,
+    tool: &Tool,
+    args: &Map<String, Value>,
+    client: Option<&str>,
+) -> PolicyEval {
+    if !is_enabled_for_client(server, client) {
+        return PolicyEval {
+            decision: Decision::Deny,
+            reason: None,
+        };
+    }
+    let name = tool.name.as_ref();
+    if let Some(agent) = agent_policy(server, client)
+        && let Some(effect) = match_rules(&agent.rules, name, args)
+    {
+        return PolicyEval {
+            decision: effect_to_decision(effect),
+            reason: Some("arg_rule"),
+        };
+    }
+    if let Some(effect) = match_rules(&server.rules, name, args) {
+        return PolicyEval {
+            decision: effect_to_decision(effect),
+            reason: Some("arg_rule"),
+        };
+    }
+    PolicyEval {
+        decision: decide_for_client(mode, server, tool, client),
+        reason: None,
+    }
+}
+
+fn effect_to_decision(effect: RuleEffect) -> Decision {
+    match effect {
+        RuleEffect::Allow => Decision::Allow,
+        RuleEffect::Confirm => Decision::Confirm,
+        RuleEffect::Deny => Decision::Deny,
+    }
+}
+
+fn rule_tool_matches(pattern: &str, name: &str, exact: bool) -> bool {
+    match exact {
+        true => pattern == name,
+        false => pattern.contains('*') && glob(pattern, name),
+    }
+}
+
+fn has_non_deny_rule(rules: &[ToolRule], name: &str) -> bool {
+    rules.iter().any(|r| {
+        r.effect != RuleEffect::Deny
+            && (rule_tool_matches(&r.tool, name, true) || rule_tool_matches(&r.tool, name, false))
+    })
+}
+
+fn match_rules(rules: &[ToolRule], name: &str, args: &Map<String, Value>) -> Option<RuleEffect> {
+    if rules.is_empty() {
+        return None;
+    }
+    for exact in [true, false] {
+        for effect in [RuleEffect::Deny, RuleEffect::Confirm, RuleEffect::Allow] {
+            if rules.iter().any(|rule| {
+                rule.effect == effect
+                    && rule_tool_matches(&rule.tool, name, exact)
+                    && rule
+                        .when
+                        .iter()
+                        .all(|(ptr, pred)| eval_predicate(args, ptr, pred, effect))
+            }) {
+                return Some(effect);
+            }
+        }
+    }
+    None
+}
+
+fn lookup_pointer<'a>(args: &'a Map<String, Value>, pointer: &str) -> Option<&'a Value> {
+    let rest = pointer.strip_prefix('/')?;
+    let (head, tail) = match rest.split_once('/') {
+        Some((h, t)) => (h, Some(t)),
+        None => (rest, None),
+    };
+    let key = if head.contains('~') {
+        Cow::Owned(head.replace("~1", "/").replace("~0", "~"))
+    } else {
+        Cow::Borrowed(head)
+    };
+    let val = args.get(key.as_ref())?;
+    match tail {
+        Some(t) => val.pointer(&format!("/{t}")),
+        None => Some(val),
+    }
+}
+
+fn scalar_str(val: &Value) -> Option<Cow<'_, str>> {
+    match val {
+        Value::String(s) => Some(Cow::Borrowed(s.as_str())),
+        Value::Number(n) => Some(Cow::Owned(n.to_string())),
+        Value::Bool(b) => Some(Cow::Borrowed(if *b { "true" } else { "false" })),
+        Value::Null | Value::Array(_) | Value::Object(_) => None,
+    }
+}
+
+fn matches_scalar(pred: &ArgPredicate, s: &str) -> bool {
+    if pred.is_empty() {
+        return false;
+    }
+    if let Some(eq) = &pred.eq
+        && s != eq
+    {
+        return false;
+    }
+    if let Some(list) = &pred.in_list
+        && !list.iter().any(|item| item == s)
+    {
+        return false;
+    }
+    if let Some(prefix) = &pred.prefix
+        && !s.starts_with(prefix.as_str())
+    {
+        return false;
+    }
+    if let Some(suffix) = &pred.suffix
+        && !s.ends_with(suffix.as_str())
+    {
+        return false;
+    }
+    if let Some(pattern) = &pred.glob
+        && !glob(pattern, s)
+    {
+        return false;
+    }
+    true
+}
+
+fn eval_predicate(
+    args: &Map<String, Value>,
+    pointer: &str,
+    pred: &ArgPredicate,
+    effect: RuleEffect,
+) -> bool {
+    let Some(val) = lookup_pointer(args, pointer) else {
+        return false;
+    };
+    if let Some(s) = scalar_str(val) {
+        return matches_scalar(pred, s.as_ref());
+    }
+    if let Value::Array(items) = val {
+        if items.is_empty() {
+            return false;
+        }
+        return match effect {
+            // Fail-safe for allow: every element must be a scalar matching the predicate.
+            RuleEffect::Allow => items
+                .iter()
+                .all(|item| scalar_str(item).is_some_and(|s| matches_scalar(pred, s.as_ref()))),
+            // Fail-safe for deny/confirm: any matching element triggers the rule.
+            RuleEffect::Deny | RuleEffect::Confirm => items
+                .iter()
+                .any(|item| scalar_str(item).is_some_and(|s| matches_scalar(pred, s.as_ref()))),
+        };
+    }
+    false
 }
 
 /// What a tool does without a rule of its own: reads run; writes follow the mode.
@@ -438,6 +633,7 @@ mod tests {
                         allow: vec!["send_reply".into()],
                         confirm: vec!["send_*".into()],
                         deny: vec!["delete_*".into()],
+                        ..Default::default()
                     },
                 ),
                 (
@@ -536,6 +732,232 @@ mod tests {
                 Some("codex")
             ),
             Decision::Deny
+        );
+    }
+
+    #[test]
+    fn decide_with_args_evaluates_predicates_arrays_and_precedence() {
+        use serde_json::json;
+        use std::collections::BTreeMap;
+
+        let to_map = |v: Value| match v {
+            Value::Object(m) => m,
+            _ => unreachable!(),
+        };
+
+        let s = Server {
+            rules: vec![
+                ToolRule {
+                    tool: "send_email".into(),
+                    effect: RuleEffect::Allow,
+                    when: BTreeMap::from([(
+                        "/to".into(),
+                        ArgPredicate {
+                            suffix: Some("@co.com".into()),
+                            ..Default::default()
+                        },
+                    )]),
+                },
+                ToolRule {
+                    tool: "send_email".into(),
+                    effect: RuleEffect::Deny,
+                    when: BTreeMap::from([(
+                        "/to".into(),
+                        ArgPredicate {
+                            in_list: Some(vec!["ceo@co.com".into()]),
+                            ..Default::default()
+                        },
+                    )]),
+                },
+                ToolRule {
+                    tool: "send_*".into(),
+                    effect: RuleEffect::Confirm,
+                    when: BTreeMap::from([(
+                        "/subject".into(),
+                        ArgPredicate {
+                            prefix: Some("[URGENT]".into()),
+                            ..Default::default()
+                        },
+                    )]),
+                },
+                ToolRule {
+                    tool: "deploy".into(),
+                    effect: RuleEffect::Allow,
+                    when: BTreeMap::from([(
+                        "/meta/env".into(),
+                        ArgPredicate {
+                            glob: Some("staging-*".into()),
+                            ..Default::default()
+                        },
+                    )]),
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Tool listing under ConfirmMode::Deny doesn't hide tools that have non-deny arg rules.
+        assert_eq!(
+            decide_for_client(ConfirmMode::Deny, &s, &tool("send_email"), None),
+            Decision::Confirm
+        );
+        assert_eq!(
+            decide_for_client(ConfirmMode::Deny, &s, &tool("deploy"), None),
+            Decision::Confirm
+        );
+        assert_eq!(
+            decide_for_client(ConfirmMode::Deny, &s, &tool("delete_all"), None),
+            Decision::Deny
+        );
+
+        // Single string matching allow rule.
+        let eval = decide_with_args(
+            ConfirmMode::Deny,
+            &s,
+            &tool("send_email"),
+            &to_map(json!({"to": "alice@co.com"})),
+            None,
+        );
+        assert_eq!(eval.decision, Decision::Allow);
+        assert_eq!(eval.reason, Some("arg_rule"));
+
+        // Deny beats Allow at same exact specificity.
+        let eval = decide_with_args(
+            ConfirmMode::Dialog,
+            &s,
+            &tool("send_email"),
+            &to_map(json!({"to": "ceo@co.com"})),
+            None,
+        );
+        assert_eq!(eval.decision, Decision::Deny);
+        assert_eq!(eval.reason, Some("arg_rule"));
+
+        // Exact allow beats glob confirm.
+        let eval = decide_with_args(
+            ConfirmMode::Dialog,
+            &s,
+            &tool("send_email"),
+            &to_map(json!({"to": "alice@co.com", "subject": "[URGENT] hi"})),
+            None,
+        );
+        assert_eq!(eval.decision, Decision::Allow);
+        assert_eq!(eval.reason, Some("arg_rule"));
+
+        // Array of strings: ALL must match for allow; ANY match triggers deny.
+        let eval = decide_with_args(
+            ConfirmMode::Dialog,
+            &s,
+            &tool("send_email"),
+            &to_map(json!({"to": ["a@co.com", "b@co.com"]})),
+            None,
+        );
+        assert_eq!(eval.decision, Decision::Allow);
+
+        // One external recipient -> allow fails, falls back to Confirm.
+        let eval = decide_with_args(
+            ConfirmMode::Dialog,
+            &s,
+            &tool("send_email"),
+            &to_map(json!({"to": ["a@co.com", "outsider@evil.com"]})),
+            None,
+        );
+        assert_eq!(eval.decision, Decision::Confirm);
+        assert_eq!(eval.reason, None);
+
+        // One denied recipient in array -> ANY match triggers Deny!
+        let eval = decide_with_args(
+            ConfirmMode::Dialog,
+            &s,
+            &tool("send_email"),
+            &to_map(json!({"to": ["a@co.com", "ceo@co.com"]})),
+            None,
+        );
+        assert_eq!(eval.decision, Decision::Deny);
+        assert_eq!(eval.reason, Some("arg_rule"));
+
+        // Missing / null / empty array / object never matches allow (fail-safe).
+        for args in [
+            json!({}),
+            json!({"to": null}),
+            json!({"to": []}),
+            json!({"to": {"email": "a@co.com"}}),
+        ] {
+            let eval = decide_with_args(
+                ConfirmMode::Dialog,
+                &s,
+                &tool("send_email"),
+                &to_map(args),
+                None,
+            );
+            assert_eq!(eval.decision, Decision::Confirm);
+            assert_eq!(eval.reason, None);
+        }
+
+        // Nested JSON pointer + glob.
+        let eval = decide_with_args(
+            ConfirmMode::Deny,
+            &s,
+            &tool("deploy"),
+            &to_map(json!({"meta": {"env": "staging-eu"}})),
+            None,
+        );
+        assert_eq!(eval.decision, Decision::Allow);
+        assert_eq!(eval.reason, Some("arg_rule"));
+    }
+
+    #[test]
+    fn agent_arg_rules_beat_server_arg_rules() {
+        use serde_json::json;
+        use std::collections::BTreeMap;
+
+        let Value::Object(args) = json!({"repo": "org/docs"}) else {
+            unreachable!()
+        };
+        let s = Server {
+            rules: vec![ToolRule {
+                tool: "push".into(),
+                effect: RuleEffect::Allow,
+                when: BTreeMap::from([(
+                    "/repo".into(),
+                    ArgPredicate {
+                        prefix: Some("org/".into()),
+                        ..Default::default()
+                    },
+                )]),
+            }],
+            agents: BTreeMap::from([(
+                "codex".into(),
+                AgentPolicy {
+                    rules: vec![ToolRule {
+                        tool: "push".into(),
+                        effect: RuleEffect::Deny,
+                        when: BTreeMap::from([(
+                            "/repo".into(),
+                            ArgPredicate {
+                                eq: Some("org/docs".into()),
+                                ..Default::default()
+                            },
+                        )]),
+                    }],
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            decide_with_args(ConfirmMode::Dialog, &s, &tool("push"), &args, Some("codex")).decision,
+            Decision::Deny
+        );
+        assert_eq!(
+            decide_with_args(
+                ConfirmMode::Dialog,
+                &s,
+                &tool("push"),
+                &args,
+                Some("claude")
+            )
+            .decision,
+            Decision::Allow
         );
     }
 }
