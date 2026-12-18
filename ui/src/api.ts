@@ -184,7 +184,19 @@ export type SkillApp = {
   missing: string[];
 };
 export type Skills = { apps: SkillApp[]; general: SkillItem[] };
-export type Entry = { at: number; client: string; tool: string; args: string[]; result: string; ms: number };
+export type Entry = {
+  at: number;
+  client: string;
+  tool: string;
+  args: string[];
+  result: string;
+  ms: number;
+  bytes_in?: number;
+  bytes_out?: number;
+  truncated?: boolean;
+  error_kind?: string;
+  policy_reason?: string;
+};
 export type Rule = "free" | "asks" | "blocked";
 /** `by`: who set the rule (this tool by name, or a pattern); `auto`: what it is without rules
  * (reads run, writes follow the gateway's mode); `write`: it may send, change or delete. */

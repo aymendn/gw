@@ -1503,6 +1503,7 @@ impl Gateway {
             args,
             result,
             ms: began.elapsed().as_millis() as u64,
+            ..Default::default()
         });
     }
 
