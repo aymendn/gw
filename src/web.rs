@@ -245,6 +245,7 @@ async fn state(State(ui): Shared) -> Reply {
                 json!({
                     "id": s.id,
                     "app": app,
+                    "community": known.and_then(|k| k.app.community.as_deref()),
                     "accounts": accounts::of(&config, app).len(),
                     "alias": server.and_then(|s| s.alias.clone()),
                     "identity": index.identity(&config, &s.id),
@@ -295,6 +296,9 @@ async fn catalog_list(State(ui): Shared) -> Reply {
                 "account_count": account_count,
                 "category": catalog::category(name),
                 "auth_kind": app.auth_kind(),
+                "setup": app.setup,
+                "community": app.community,
+                "credential": app.credential,
                 "skills_count": app.skills_count(),
             })
         })

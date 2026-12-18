@@ -117,7 +117,7 @@ pub fn list_apps(home: &GwHome, query: &str) -> Result<()> {
         } else {
             " "
         };
-        println!("{mark} {name:<14} {}: {}", app.title, app.about);
+        println!("{mark} {name:<14} {}: {}", app.display_title(), app.about);
     }
     if found.is_empty() {
         println!("Nothing built in for {query:?}.");
@@ -191,6 +191,16 @@ pub async fn add(home: &GwHome, args: Add) -> Result<()> {
         None => {
             for name in &args.names {
                 let app = catalog::get(name)?;
+                if let Some(repo) = &app.community {
+                    println!(
+                        "Community server: https://github.com/{repo} — review before granting access."
+                    );
+                }
+                if !args.no_connect {
+                    for (i, step) in app.setup.iter().enumerate() {
+                        println!("{} {}. {step}", app.title, i + 1);
+                    }
+                }
                 adding.push((with_account(name, account), app.server(account)?, Some(app)));
             }
         }

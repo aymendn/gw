@@ -123,6 +123,7 @@ export async function refreshAll() {
 export type AppRow = {
   identity: string | null;
   category: string;
+  community: string | null;
   auth_kind: "oauth" | "key" | "local" | "none";
   auth_warning: string | null;
   auth_expires_at: number | null;
@@ -166,6 +167,9 @@ export type CatalogApp = {
   tags: string;
   category: string;
   auth_kind: "oauth" | "key" | "local";
+  community: string | null;
+  setup: string[];
+  credential: string | null;
   skills_count: number;
   account_count: number;
   added: boolean;

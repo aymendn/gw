@@ -27,9 +27,16 @@ pub const DAILY_BRIEF: &str = include_str!("../templates/skills/daily-brief.md")
 pub struct App {
     pub title: String,
     pub about: String,
+    /// GitHub owner/repository for third-party implementations.
+    pub community: Option<String>,
     /// Extra words to find it by.
     #[serde(default)]
     pub tags: String,
+    /// Prerequisites shown before connecting.
+    #[serde(default)]
+    pub setup: Vec<String>,
+    #[serde(default)]
+    pub credential: Option<String>,
     /// Skills its maker publishes.
     #[serde(default)]
     pub skills: Option<Skills>,
@@ -97,7 +104,16 @@ pub fn search(query: &str) -> Vec<(String, App)> {
         .iter()
         .filter_map(|(name, app)| {
             let title = app.title.to_lowercase();
-            let rest = format!("{} {}", app.about, app.tags).to_lowercase();
+            let rest = format!(
+                "{} {} {}",
+                app.about,
+                app.tags,
+                app.community
+                    .as_ref()
+                    .map(|repo| format!("community {repo}"))
+                    .unwrap_or_default()
+            )
+            .to_lowercase();
             let mut score = 0;
             for w in &words {
                 score += if name.starts_with(w.as_str()) || title.starts_with(w.as_str()) {
@@ -128,6 +144,13 @@ pub fn get(name: &str) -> Result<&'static App> {
 }
 
 impl App {
+    pub fn display_title(&self) -> String {
+        match &self.community {
+            Some(repo) => format!("{} [Community: {repo}]", self.title),
+            None => self.title.clone(),
+        }
+    }
+
     /// The server block for one account. Each account gets its own secrets.
     pub fn server(&self, account: Option<&str>) -> Result<toml::Table> {
         let text = fill(&toml::to_string(&self.server)?, account);
@@ -161,13 +184,24 @@ impl App {
 pub fn category(id: &str) -> &'static str {
     let name = of(id).map_or(id, |a| a.name);
     match name {
-        "gmail" | "calendar" | "drive" | "google-tasks" | "youtube" => "Google",
-        "ticktick" | "todoist" | "clickup" | "linear" | "atlassian" | "monday" => "Tasks",
-        "notion" | "airtable" | "dropbox" | "granola" | "fireflies" | "miro" => "Notes",
-        "canva" | "webflow" => "Design",
-        "github" | "sentry" | "vercel" | "supabase" | "neon" | "cloudflare" | "posthog"
-        | "huggingface" | "context7" | "deepwiki" => "Dev",
-        "stripe" | "paypal" | "intercom" | "zapier" | "apify" | "exa" => "Data",
+        "google-search-console"
+        | "google-analytics"
+        | "gmail"
+        | "calendar"
+        | "drive"
+        | "google-sheets"
+        | "google-tasks"
+        | "youtube" => "Google",
+        "asana" | "trello" | "ticktick" | "todoist" | "clickup" | "linear" | "atlassian"
+        | "monday" => "Tasks",
+        "obsidian" | "notion" | "airtable" | "dropbox" | "calendly" | "granola" | "fireflies"
+        | "miro" => "Notes",
+        "figma" | "canva" | "webflow" => "Design",
+        "postgresql" | "docker-hub" | "playwright" | "chrome-devtools" | "mongodb"
+        | "shopify-dev" | "aws" | "gitlab" | "github" | "sentry" | "vercel" | "supabase"
+        | "neon" | "cloudflare" | "posthog" | "huggingface" | "context7" | "deepwiki" => "Dev",
+        "hubspot" | "n8n" | "brave-search" | "mailchimp" | "make" | "firecrawl" | "perplexity"
+        | "tavily" | "stripe" | "paypal" | "intercom" | "zapier" | "apify" | "exa" => "Data",
         _ => "Other",
     }
 }
@@ -188,6 +222,41 @@ pub fn notes(name: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use crate::config::{Config, valid_id};
+
+    #[test]
+    fn community_apps_identify_their_source() {
+        let hits = search("community");
+        for name in [
+            "youtube",
+            "slack",
+            "discord",
+            "telegram",
+            "asana",
+            "hubspot",
+            "n8n",
+            "obsidian",
+            "google-search-console",
+            "postgresql",
+        ] {
+            let app = get(name).unwrap();
+            let repo = app.community.as_ref().unwrap();
+            assert_eq!(repo.split('/').count(), 2);
+            assert!(app.display_title().contains(repo));
+            assert!(hits.iter().any(|(id, _)| id == name));
+        }
+    }
+
+    #[test]
+    fn local_and_key_apps_explain_setup() {
+        for (name, app) in all() {
+            if matches!(app.auth_kind(), "local" | "key") {
+                assert!(!app.setup.is_empty(), "{name} needs setup instructions");
+            }
+            if app.auth_kind() == "local" {
+                assert_eq!(app.credential.is_some(), !app.secrets.is_empty(), "{name}");
+            }
+        }
+    }
 
     #[test]
     fn every_app_is_valid() {

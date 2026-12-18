@@ -1,4 +1,4 @@
-# Apps for `gw add <name>`. All run by the service itself unless `about` says community.
+# Apps for `gw add <name>`. Third-party implementations declare their community repository.
 # `skills`: what its maker publishes on GitHub that's useful here. Apps that deliver their
 # skills over MCP (Exa, Context7, Hugging Face...) need none.
 # `{_account}` becomes `_work` for `--account work`, so each account has its own secrets.
@@ -50,6 +50,17 @@ scopes = [
   "https://www.googleapis.com/auth/drive.file",
 ]
 
+[google-sheets]
+title = "Google Sheets"
+about = "Read and update spreadsheets"
+tags = "google tables rows cells formulas"
+secrets = { "google_client{_account}" = "google" }
+[google-sheets.server]
+url = "https://sheetsmcp.googleapis.com/mcp/v1"
+[google-sheets.server.oauth]
+client = "secret:google_client{_account}"
+scopes = ["https://www.googleapis.com/auth/spreadsheets"]
+
 [google-tasks]
 title = "Google Tasks"
 about = "To-do lists"
@@ -61,7 +72,31 @@ url = "https://tasksmcp.googleapis.com/mcp/v1"
 client = "secret:google_client{_account}"
 scopes = ["https://www.googleapis.com/auth/tasks"]
 
+[google-analytics]
+title = "Google Analytics"
+about = "Run read-only GA4 reports"
+tags = "ga4 metrics traffic reports"
+setup = [
+  "Install uv from https://docs.astral.sh/uv/ and make sure uvx is on your PATH.",
+  "In https://console.cloud.google.com enable the Google Analytics Admin and Data APIs. Create a service account and grant its email Viewer access in GA4 under Admin > Property access management.",
+  "Download a JSON key. For the default account, run gw secret set google-analytics_key --file /path/to/key.json with the actual file path, then select Connect. For another account, paste compact single-line JSON when prompted.",
+]
+credential = "Service account"
+secrets = { "google-analytics_key{_account}" = "Paste the single-line service account JSON with GA4 Viewer access." }
+[google-analytics.server]
+command = "uvx"
+args = ["analytics-mcp==1.1.1"]
+files = { "analytics.json" = "secret:google-analytics_key{_account}" }
+env = { GOOGLE_APPLICATION_CREDENTIALS = "analytics.json" }
+
 [youtube]
+community = "mrsknetwork/ytmcp"
+credential = "API key"
+setup = [
+  "Install Node.js 24 LTS from https://nodejs.org and make sure npx is on your PATH.",
+  "In https://console.cloud.google.com select a project, enable YouTube Data API v3, then open Credentials > Create credentials > API key. Restrict the key to YouTube Data API v3.",
+  "Select Connect to run the community server locally and paste your key into the hidden prompt.",
+]
 title = "YouTube"
 about = "Search, transcripts and channels (community server)"
 tags = "google video"
@@ -73,6 +108,12 @@ env = { GOOGLE_API_KEY = "secret:youtube_key{_account}" }
 allow = ["list_comment_replies"]
 
 # --- Tasks and projects ---------------------------------------------------------------
+
+[trello]
+title = "Trello"
+about = "Boards, lists and cards"
+tags = "kanban tasks projects"
+server = { url = "https://mcp.trello.com/v1", oauth = {} }
 
 [ticktick]
 title = "TickTick"
@@ -165,6 +206,12 @@ about = "Files and folders"
 tags = "storage"
 server = { url = "https://mcp.dropbox.com/mcp" }
 
+[calendly]
+title = "Calendly"
+about = "Availability, events and bookings"
+tags = "calendar scheduling meetings"
+server = { url = "https://mcp.calendly.com", oauth = {} }
+
 [granola]
 title = "Granola"
 about = "Meeting notes"
@@ -184,6 +231,12 @@ tags = "diagrams"
 server = { url = "https://mcp.miro.com/" }
 
 # --- Design ---------------------------------------------------------------------------
+
+[figma]
+title = "Figma"
+about = "Design files, components and layouts"
+tags = "design prototypes dev mode"
+server = { url = "https://mcp.figma.com/mcp", oauth = {} }
 
 [canva]
 title = "Canva"
@@ -212,7 +265,91 @@ server = { url = "https://mcp.webflow.com/mcp" }
 
 # --- Development ----------------------------------------------------------------------
 
+[playwright]
+title = "Playwright"
+about = "Automate Chrome in an isolated session"
+tags = "browser testing automation"
+setup = [
+  "Install Node.js 24 LTS from https://nodejs.org and make sure npx is on your PATH.",
+  "Install Google Chrome from https://www.google.com/chrome/ on this computer.",
+  "Select Connect to download the Playwright server. It starts with a fresh browser profile and cannot reuse your regular Chrome sign-ins.",
+]
+[playwright.server]
+command = "npx"
+args = ["-y", "@playwright/mcp@0.0.88", "--browser", "chrome", "--isolated"]
+
+[chrome-devtools]
+title = "Chrome DevTools"
+about = "Inspect performance, network requests and console logs"
+tags = "browser debugging chrome"
+setup = [
+  "Install Node.js 24 LTS from https://nodejs.org and make sure npx is on your PATH.",
+  "Install Google Chrome from https://www.google.com/chrome/ on this computer.",
+  "Select Connect to download the server. It opens a temporary Chrome profile. Usage statistics and CrUX lookups are disabled.",
+]
+[chrome-devtools.server]
+command = "npx"
+args = ["-y", "chrome-devtools-mcp@1.17.0", "--isolated", "--no-usage-statistics", "--no-performance-crux"]
+
+[shopify-dev]
+title = "Shopify Dev"
+about = "Search Shopify developer docs and validate themes and API queries"
+tags = "liquid graphql ecommerce"
+setup = [
+  "Install Node.js 24 LTS from https://nodejs.org and make sure npx is on your PATH.",
+  "Select Connect to download the Shopify developer server. No store credentials are needed. This server does not manage orders or inventory.",
+]
+[shopify-dev.server]
+command = "npx"
+args = ["-y", "@shopify/dev-mcp@1.19.8"]
+
+[mongodb]
+title = "MongoDB"
+about = "Query collections and inspect schemas in read-only mode"
+tags = "database atlas nosql"
+setup = [
+  "Install Node.js 24 LTS from https://nodejs.org and make sure npx is on your PATH.",
+  "Create a read-only database user. In Atlas, allow your current IP and open Connect > Drivers. For a local server, use its MongoDB URI.",
+  "Select Connect and paste the connection string with the database name and encoded credentials into the hidden prompt.",
+]
+credential = "Connection string"
+secrets = { "mongodb_key{_account}" = "Paste the MongoDB URI for a read-only user from Atlas > Connect > Drivers or your local database." }
+[mongodb.server]
+command = "npx"
+args = ["-y", "mongodb-mcp-server@3.6.0", "--readOnly"]
+env = { MDB_MCP_CONNECTION_STRING = "secret:mongodb_key{_account}" }
+
+[docker-hub]
+title = "Docker Hub"
+about = "Search public images and inspect repository metadata"
+tags = "docker containers registry"
+setup = [
+  "Start Docker and verify docker info works with the default socket.",
+  "Build the official image in a terminal with this command: docker build -t gw-docker-hub https://github.com/docker/hub-mcp.git",
+  "Select Connect to run the image locally. Public Hub access only. The server cannot manage running containers.",
+]
+[docker-hub.server]
+command = "docker"
+args = ["run", "--rm", "-i", "gw-docker-hub", "--transport=stdio"]
+
+[aws]
+title = "AWS"
+about = "Explore AWS resources in us-east-1"
+tags = "amazon web services cloud infrastructure"
+server = { url = "https://aws-mcp.us-east-1.api.aws/mcp", oauth = {} }
+
+[gitlab]
+title = "GitLab"
+about = "Repositories, issues and merge requests on GitLab.com"
+tags = "git code pipelines ci"
+server = { url = "https://gitlab.com/api/v4/mcp", oauth = {} }
+
 [github]
+setup = [
+  "Open https://github.com/settings/personal-access-tokens/new and select the owner, repositories and expiration date.",
+  "Grant only the permissions you need. For example, choose read access to Contents to browse code. Generate and copy the token.",
+  "Select Connect and paste the token into the hidden prompt.",
+]
 title = "GitHub"
 about = "Repositories, issues and pull requests"
 tags = "git code"
@@ -297,6 +434,18 @@ skills = { from = "intercom/intercom-plugin", names = [
 ] }
 server = { url = "https://mcp.intercom.com/mcp" }
 
+[mailchimp]
+title = "Mailchimp"
+about = "Email campaigns and audiences"
+tags = "marketing newsletters subscribers"
+server = { url = "https://mcp.mailchimp.com/mcp", oauth = {} }
+
+[make]
+title = "Make"
+about = "Run automation scenarios"
+tags = "workflows integrations integromat"
+server = { url = "https://mcp.make.com", oauth = {} }
+
 [zapier]
 title = "Zapier"
 about = "9,000+ apps, Gmail included, through Zapier's servers"
@@ -316,6 +465,40 @@ skills = { from = "apify/agent-skills", names = [
 url = "https://mcp.apify.com"
 allow = ["get-actor-run", "fetch-actor-mcp-tool-list"]
 
+[brave-search]
+title = "Brave Search"
+about = "Search the web, news, images and videos"
+tags = "api key research web"
+setup = [
+  "Install Node.js 24 LTS from https://nodejs.org and make sure npx is on your PATH.",
+  "Open https://api-dashboard.search.brave.com and choose a Search API plan. Check the plan limits and pricing, then create a key under API Keys.",
+  "Select Connect and paste the key into the hidden prompt.",
+]
+credential = "API key"
+secrets = { "brave-search_key{_account}" = "Create a Search API key at https://api-dashboard.search.brave.com under API Keys." }
+[brave-search.server]
+command = "npx"
+args = ["-y", "@brave/brave-search-mcp-server@2.2.0"]
+env = { BRAVE_API_KEY = "secret:brave-search_key{_account}" }
+
+[firecrawl]
+title = "Firecrawl"
+about = "Scrape websites and extract structured data"
+tags = "web crawl research search"
+server = { url = "https://mcp.firecrawl.dev/v2/mcp-oauth", oauth = {} }
+
+[perplexity]
+title = "Perplexity"
+about = "Search and research with citations"
+tags = "web answers sources"
+server = { url = "https://api.perplexity.ai/mcp", oauth = {} }
+
+[tavily]
+title = "Tavily"
+about = "Search the web and extract page content"
+tags = "web research crawl"
+server = { url = "https://mcp.tavily.com/mcp", oauth = {} }
+
 [exa]
 title = "Exa"
 about = "Web search (no account needed)"
@@ -333,3 +516,150 @@ title = "DeepWiki"
 about = "Ask about any public GitHub repository (no account needed)"
 tags = "docs code"
 server = { url = "https://mcp.deepwiki.com/mcp" }
+
+# --- Community servers ---------------------------------------------------------------
+
+[slack]
+title = "Slack"
+community = "korotovsky/slack-mcp-server"
+about = "Read channels and conversation history with a bot"
+credential = "Bot token"
+setup = [
+  "Install Node.js 24 LTS from https://nodejs.org and make sure npx is on your PATH.",
+  "Create an app at https://api.slack.com/apps and add channels:read, channels:history and users:read under OAuth & Permissions. Install it in your workspace and invite the bot to the channels it needs.",
+  "Select Connect and follow the prompts. Paste the bot token beginning with xoxb-.",
+]
+secrets = { "community_slack{_account}" = "Paste the bot token beginning with xoxb-." }
+[slack.server]
+command = "npx"
+args = ["-y", "slack-mcp-server@1.3.0", "--transport", "stdio"]
+env = { "SLACK_MCP_XOXB_TOKEN" = "secret:community_slack{_account}" }
+
+[discord]
+title = "Discord"
+community = "echohello-dev/discord-mcp"
+about = "Read and send messages through a Discord bot"
+credential = "Bot token"
+setup = [
+  "Install Node.js 24 LTS from https://nodejs.org and make sure npx is on your PATH.",
+  "Create a bot at https://discord.com/developers/applications and enable Message Content Intent for message reads. Invite it with View Channels and Read Message History. Grant Send Messages only if needed.",
+  "Select Connect and follow the prompts. Paste the bot token from the Bot page.",
+]
+secrets = { "community_discord{_account}" = "Paste the bot token from the Bot page." }
+[discord.server]
+command = "npx"
+args = ["-y", "@echohello/discord-mcp@2026.9.22"]
+env = { "DISCORD_TOKEN" = "secret:community_discord{_account}" }
+
+[telegram]
+title = "Telegram"
+community = "node2flow-th/telegram-bot-mcp-community"
+about = "Send messages and manage chats with a bot"
+credential = "Bot token"
+setup = [
+  "Install Node.js 24 LTS from https://nodejs.org and make sure npx is on your PATH.",
+  "Open https://t.me/BotFather and use /newbot. Start a chat with the bot or invite it to the intended group. It can only access chats allowed by Telegram.",
+  "Select Connect and follow the prompts. Paste the token from BotFather.",
+]
+secrets = { "community_telegram{_account}" = "Paste the token from BotFather." }
+[telegram.server]
+command = "npx"
+args = ["-y", "@node2flow/telegram-bot-mcp@1.0.4"]
+env = { "TELEGRAM_BOT_TOKEN" = "secret:community_telegram{_account}" }
+
+[asana]
+title = "Asana"
+community = "roychri/mcp-server-asana"
+about = "Find projects and manage tasks"
+credential = "Personal token"
+setup = [
+  "Install Node.js 24 LTS from https://nodejs.org and make sure npx is on your PATH.",
+  "Open https://app.asana.com/0/developer-console and create a personal access token. The server can act with your account permissions.",
+  "Select Connect and follow the prompts. Paste your Asana personal access token.",
+]
+secrets = { "community_asana{_account}" = "Paste your Asana personal access token." }
+[asana.server]
+command = "npx"
+args = ["-y", "@roychri/mcp-server-asana@1.8.0"]
+env = { "ASANA_ACCESS_TOKEN" = "secret:community_asana{_account}" }
+
+[hubspot]
+title = "HubSpot"
+community = "cloud9-labs/mcp-hubspot"
+about = "Work with contacts, companies and deals"
+credential = "Private app token"
+setup = [
+  "Install Node.js 24 LTS from https://nodejs.org and make sure npx is on your PATH.",
+  "Create a HubSpot private app in your account. Start with CRM read scopes for contacts, companies and deals. Grant write scopes only for records you want the server to edit.",
+  "Select Connect and follow the prompts. Paste the private app access token.",
+]
+secrets = { "community_hubspot{_account}" = "Paste the private app access token." }
+[hubspot.server]
+command = "npx"
+args = ["-y", "@cloud9-labs/mcp-hubspot@0.1.0"]
+env = { "HUBSPOT_ACCESS_TOKEN" = "secret:community_hubspot{_account}" }
+
+[n8n]
+title = "n8n"
+community = "czlonkowski/n8n-mcp"
+about = "Explore nodes and manage workflows on your instance"
+credential = "API key"
+setup = [
+  "Install Node.js 24 LTS from https://nodejs.org and make sure npx is on your PATH.",
+  "In n8n, open Settings > n8n API and create a key with the minimum permissions needed. Use only your own trusted instance URL. The server can modify workflows.",
+  "Select Connect and follow the prompts. Paste your n8n API key in the key prompt.",
+]
+secrets = { "community_n8n{_account}" = "Paste your n8n API key in the key prompt.", "community_n8n_url{_account}" = "Enter the base URL of your own n8n instance, including https:// and no /api suffix." }
+[n8n.server]
+command = "npx"
+args = ["-y", "n8n-mcp@2.108.0"]
+env = { "N8N_API_KEY" = "secret:community_n8n{_account}", "N8N_API_URL" = "secret:community_n8n_url{_account}", MCP_MODE = "stdio", DISABLE_CONSOLE_OUTPUT = "true", N8N_MCP_TELEMETRY_DISABLED = "true" }
+
+[obsidian]
+title = "Obsidian"
+community = "t-rhex/obsidian-mcp-server"
+about = "Search and edit Markdown notes in a local vault"
+credential = "Vault path"
+setup = [
+  "Install Node.js 24 LTS from https://nodejs.org and make sure npx is on your PATH.",
+  "Back up the vault or use a copy. This server can edit and delete files directly. Automatic Git sync is disabled.",
+  "Select Connect and follow the prompts. Enter the absolute path to the vault folder, without quotes.",
+]
+secrets = { "community_obsidian{_account}" = "Enter the absolute path to the vault folder, without quotes." }
+[obsidian.server]
+command = "npx"
+args = ["-y", "mcp-obsidian-vault@0.4.0"]
+env = { "OBSIDIAN_VAULT_PATH" = "secret:community_obsidian{_account}", GIT_AUTO_SYNC = "false" }
+
+[google-search-console]
+title = "Google Search Console"
+community = "ni-c/google-search-console-mcp"
+about = "Read search performance, sitemaps and indexing data"
+credential = "Service account"
+setup = [
+  "Install Node.js 24 LTS from https://nodejs.org and make sure npx is on your PATH.",
+  "Enable the Search Console API at https://console.cloud.google.com and create a service account. Add its email under Search Console > Settings > Users and permissions. Download a JSON key. For the default account, import it with gw secret set community_google_search_console --file /path/to/key.json",
+  "Select Connect and follow the prompts. Paste the service account JSON as one line if prompted.",
+]
+secrets = { "community_google_search_console{_account}" = "Paste the service account JSON as one line if prompted." }
+[google-search-console.server]
+command = "npx"
+args = ["-y", "@ni-c/google-search-console-mcp@0.3.0"]
+files = { "search-console.json" = "secret:community_google_search_console{_account}" }
+env = { GSC_SERVICE_ACCOUNT_KEY_FILE = "search-console.json", GSC_READ_ONLY = "true" }
+
+[postgresql]
+title = "PostgreSQL"
+community = "crystaldba/postgres-mcp"
+about = "Inspect schemas and run restricted SQL queries"
+credential = "Connection string"
+setup = [
+  "Install uv from https://docs.astral.sh/uv/ and make sure uvx is on your PATH.",
+  "Create a read-only database role with access only to the schemas you want to query. Use a postgresql:// URI with encoded credentials and TLS for remote databases.",
+  "Select Connect and follow the prompts. Paste the PostgreSQL connection URI for the read-only role.",
+]
+secrets = { "community_postgresql{_account}" = "Paste the PostgreSQL connection URI for the read-only role." }
+[postgresql.server]
+command = "uvx"
+args = ["postgres-mcp==0.3.0", "--access-mode=restricted"]
+env = { "DATABASE_URI" = "secret:community_postgresql{_account}" }

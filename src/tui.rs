@@ -663,7 +663,9 @@ impl App {
             ADD => self
                 .found
                 .iter()
-                .map(|(name, app)| Line::from(format!("{name:<14} {}: {}", app.title, app.about)))
+                .map(|(name, app)| {
+                    Line::from(format!("{name:<14} {}: {}", app.display_title(), app.about))
+                })
                 .collect(),
             SECRETS => match &self.secrets {
                 Ok(names) => names
