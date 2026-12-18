@@ -11,7 +11,8 @@ import { Empty, Skeleton } from "@/components/ui/section";
 import AppIcon from "@/components/AppIcon";
 import AppDialog from "./AppDialog";
 import AddDialog, { Custom } from "./AddDialog";
-import { Categories, Reconnect, Status } from "./Shared";
+import { Categories, Reconnect, Status, SetupSteps } from "./Shared";
+import { connections, matchesDiscover, sources, type Connection, type Source } from "./discover";
 
 export default function Apps({ state, route }: { state?: State; route: string[] }) {
   const { data: catalog, error } = useApi<CatalogApp[]>("/catalog");
@@ -19,6 +20,14 @@ export default function Apps({ state, route }: { state?: State; route: string[] 
   const [view, set] = useState(0),
     [query, search] = useState(""),
     [category, filter] = useState("All");
+  const [source, setSource] = useState<Source | null>(null);
+  const [connection, setConnection] = useState<Connection | null>(null);
+  const resetFilters = () => {
+    search("");
+    filter("All");
+    setSource(null);
+    setConnection(null);
+  };
   const adding = route[0] === "add",
     open = !adding && route[0];
   const groups = new Map<string, AppRow[]>();
@@ -29,10 +38,13 @@ export default function Apps({ state, route }: { state?: State; route: string[] 
   }
   const matches = (...values: unknown[]) => values.join(" ").toLowerCase().includes(query.trim().toLowerCase());
   const connected = [...groups.values()].filter((rows) =>
-    rows.some((a) => matches(a.title, a.app, a.id, a.about, a.alias, a.identity)),
+    rows.some((a) => matches(a.title, a.app, a.id, a.about, a.alias, a.identity, a.community && "community " + a.community)),
   );
   const found = catalog?.filter(
-    (a) => (category === "All" || category === a.category) && matches(a.title, a.name, a.tags, a.about),
+    (a) =>
+      (category === "All" || category === a.category) &&
+      matchesDiscover(a, source, connection) &&
+      matches(a.title, a.name, a.tags, a.about, a.auth_kind, a.credential, a.community && "community " + a.community),
   );
   const popular = ["github", "slack", "gmail", "notion", "linear", "drive", "figma", "calendar"];
   const preview = catalog
@@ -43,7 +55,9 @@ export default function Apps({ state, route }: { state?: State; route: string[] 
         (popular.includes(b.name) ? popular.indexOf(b.name) : 99),
     )
     .slice(0, 6);
-  const pick = (a: CatalogApp) => (a.added ? go("apps/add/" + a.name) : run(["add", a.name]));
+  const [setup, showSetup] = useState<CatalogApp | null>(null);
+  const pick = (a: CatalogApp) => a.setup.length ? showSetup(a) : connect(a);
+  const connect = (a: CatalogApp) => (a.added ? go("apps/add/" + a.name) : run(["add", a.name]));
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (
@@ -68,8 +82,19 @@ export default function Apps({ state, route }: { state?: State; route: string[] 
     addEventListener("keydown", key);
     return () => removeEventListener("keydown", key);
   }, [route.length]);
+  if (open) return <AppDialog id={open} state={state} />;
   return (
-    <div className="space-y-5">
+    <div className="space-y-8">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-medium tracking-tight">Apps</h1>
+          <p className="mt-1 text-default-500">Manage connected apps, accounts and plugins</p>
+        </div>
+        <div className="line">
+          <Button variant="bordered" onClick={() => { resetFilters(); set(1); }}>Browse directory</Button>
+          <Button variant="solid" onClick={() => go("apps/add")}><Plus /> Add app</Button>
+        </div>
+      </div>
       <div className="line flex-wrap justify-between">
         <div className="segments">
           {["Connected", "Discover", "Custom & Plugins"].map((v, i) => (
@@ -79,8 +104,7 @@ export default function Apps({ state, route }: { state?: State; route: string[] 
               aria-pressed={view === i}
               onClick={() => {
                 set(i);
-                search("");
-                filter("All");
+                resetFilters();
               }}
             >
               {v} <span className="ml-1 text-default-500">{[groups.size, catalog?.length][i]}</span>
@@ -93,16 +117,12 @@ export default function Apps({ state, route }: { state?: State; route: string[] 
               <Search className="absolute left-3 top-2.5 size-4 text-default-500" />
               <Input
                 placeholder="Search apps"
-                className="bg-content1 pl-9 shadow-card"
+                className="bg-default-100 pl-9 border border-default-300 rounded-[10px] sm:w-60"
                 value={query}
                 onChange={(e) => search(e.target.value)}
               />
             </label>
           )}
-          <Button variant="solid" size="md" onClick={() => go("apps/add")}>
-            <Plus />
-            Add app <kbd className="ml-2 opacity-60">a</kbd>
-          </Button>
         </div>
       </div>
       {state?.notices.map((n) => (
@@ -127,7 +147,7 @@ export default function Apps({ state, route }: { state?: State; route: string[] 
           ) : !connected.length ? (
             <Empty>{apps.length ? "No matching accounts." : "Connect your first app to get started."}</Empty>
           ) : (
-            <div className="border-t border-divider">
+            <div>
               {connected.map((rows) => (
                 <Connected key={rows[0].app} rows={rows} />
               ))}
@@ -145,7 +165,10 @@ export default function Apps({ state, route }: { state?: State; route: string[] 
                 {preview.map((a) => (
                   <button key={a.name} className="line panel p-3 hover:bg-default-100" onClick={() => pick(a)}>
                     <AppIcon small name={a.name} />
-                    <span className="truncate text-sm font-medium">{a.title}</span>
+                    <span className="min-w-0 text-left">
+                      <span className="block truncate text-sm font-medium">{a.title}</span>
+                      {a.community && <Badge tone="warning">Community</Badge>}
+                    </span>
                     <Plus className="ml-auto size-4 shrink-0 text-default-500" />
                   </button>
                 ))}
@@ -155,7 +178,37 @@ export default function Apps({ state, route }: { state?: State; route: string[] 
         </>
       ) : view === 1 ? (
         <>
-          <Categories value={category} onChange={filter} />
+          <div className="space-y-2">
+            <Categories value={category} onChange={filter} />
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+              <div className="filters items-center" role="group" aria-label="Source">
+                <span className="mr-1 text-xs text-default-500">Source</span>
+                {sources.map((item) => (
+                  <button key={item} aria-pressed={source === item}
+                    onClick={() => setSource(source === item ? null : item)}>
+                    {item}
+                  </button>
+                ))}
+              </div>
+              <div className="filters items-center" role="group" aria-label="Connection">
+                <span className="mr-1 text-xs text-default-500">Connection</span>
+                {connections.map((item) => (
+                  <button key={item} aria-pressed={connection === item}
+                    onClick={() => setConnection(connection === item ? null : item)}>
+                    {item}
+                  </button>
+                ))}
+              </div>
+              {found && (
+                <div className="ml-auto flex items-center gap-3 text-xs text-default-500">
+                  <span role="status">{plural(found.length, "app")}</span>
+                  {(query || category !== "All" || source || connection) && (
+                    <button className="text-primary hover:underline" onClick={resetFilters}>Clear all</button>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
           {error ? (
             <p role="alert">{error.message}</p>
           ) : !found ? (
@@ -166,19 +219,21 @@ export default function Apps({ state, route }: { state?: State; route: string[] 
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
               {found.map((a) => (
                 <article className="panel flex flex-col gap-3" key={a.name}>
-                  <div className="line">
+                  <div className="line flex-wrap">
                     <AppIcon name={a.name} />
                     <h2>{a.title}</h2>
+                    {a.community && <Badge tone="warning">Community</Badge>}
                   </div>
                   <p className="muted line-clamp-2" title={a.about}>
                     {a.about}
                   </p>
                   <div className="line mt-auto flex-wrap">
-                    <Badge>{{ oauth: "1-click OAuth", key: "API key", local: "Local" }[a.auth_kind]}</Badge>
+                    <Badge>{{ oauth: "OAuth", key: "API key", local: "Local" }[a.auth_kind]}</Badge>
+                    {a.credential && <Badge>{a.credential}</Badge>}
                     {a.skills_count > 0 && <Badge>{plural(a.skills_count, "skill")}</Badge>}
                   </div>
                   <Button size="md" variant="bordered" onClick={() => pick(a)}>
-                    {a.added ? "Connected · + Account" : "Connect"}
+                    {a.setup.length ? "View setup" : a.added ? "Connected · + Account" : "Connect"}
                   </Button>
                 </article>
               ))}
@@ -188,8 +243,19 @@ export default function Apps({ state, route }: { state?: State; route: string[] 
       ) : (
         <Custom />
       )}
-      <Dialog open={!!open} onClose={() => go("apps")} title={open || "App"} wide>
-        {open && <AppDialog id={open} state={state} />}
+      <Dialog open={!!setup} onClose={() => showSetup(null)} title={setup?.title ?? "Setup"}>
+        {setup && (
+          <div className="space-y-5 p-6">
+            <div className="line pr-8">
+              <AppIcon name={setup.name} />
+              <h2>Set up {setup.title}</h2>
+            </div>
+            <SetupSteps setup={setup} />
+            <Button onClick={() => { showSetup(null); connect(setup); }}>
+              {setup.added ? "Add another account" : "Connect"}
+            </Button>
+          </div>
+        )}
       </Dialog>
       <Dialog open={adding} onClose={() => go("apps")} title="Add an app">
         <AddDialog preset={route[1] ?? null} />
@@ -201,14 +267,15 @@ function Connected({ rows }: { rows: AppRow[] }) {
   const a = rows.find((r) => r.default) ?? rows[0];
   return (
     <button data-account onClick={() => go("apps/" + a.id)}
-      className="group flex w-full items-center gap-4 border-b border-divider py-4 text-left transition-colors hover:bg-default-100/50">
+      className="group flex w-full items-center gap-3 border-b border-divider py-4 last:border-0 text-left transition-colors hover:bg-default-100/50">
       <AppIcon name={a.app} url={a.icon_url} />
       <span className="min-w-0 flex-1">
         <span className="block truncate text-sm font-medium">{a.title || a.app}</span>
-        <span className="muted block truncate">{a.about || `${plural(rows.length, "account")} · ${a.tools === null ? "Tools not indexed" : plural(a.tools, "tool")}`}</span>
+        <span className="muted mt-1 block truncate">{a.about || `${plural(rows.length, "account")} · ${a.tools === null ? "Tools not indexed" : plural(a.tools, "tool")}`}</span>
       </span>
       <span className="hidden text-xs text-default-500 sm:block">{plural(rows.length, "account")}</span>
-      <Status rows={rows} />
+      {a.community && <Badge tone="warning">Community</Badge>}
+      {rows.some(row => row.problem || !row.enabled || row.auth_warning) && <Status rows={rows} />}
       <ChevronRight className="size-4 shrink-0 text-default-400 group-hover:text-foreground" />
     </button>
   );

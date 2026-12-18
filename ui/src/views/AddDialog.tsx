@@ -1,7 +1,8 @@
 import { useMemo, useState } from "react";
 import { ArrowLeft, Plus, Search } from "lucide-react";
 import AppIcon from "@/components/AppIcon";
-import { Categories, Snippet } from "./Shared";
+import { Badge } from "@/components/ui/badge";
+import { Categories, Snippet, SetupSteps } from "./Shared";
 import { ImportServer } from "./Agents";
 import { post, refreshAll, type DuplicateMcp, useApi, type CatalogApp } from "@/api";
 import { useRun } from "@/run";
@@ -50,7 +51,7 @@ export default function AddDialog({ preset }: { preset: string | null }) {
       .filter(
         (a) =>
           (category === "All" || category === a.category) &&
-          words.every((w) => `${a.name} ${a.title} ${a.about} ${a.tags}`.toLowerCase().includes(w)),
+          words.every((w) => `${a.name} ${a.title} ${a.about} ${a.tags} ${a.community ? "community " + a.community : ""}`.toLowerCase().includes(w)),
       )
       .sort((a, b) => rank(a) - rank(b) || Number(a.added) - Number(b.added));
   }, [catalog, q, category]);
@@ -59,7 +60,27 @@ export default function AddDialog({ preset }: { preset: string | null }) {
     run(args);
     go("apps");
   };
-  const pick = (a: CatalogApp) => (a.added ? setAnother(a.name) : start(["add", a.name]));
+  const [review, setReview] = useState<CatalogApp | null>(null);
+  const pick = (a: CatalogApp) => {
+    if (a.added) setAnother(a.name);
+    else if (a.setup.length) setReview(a);
+    else start(["add", a.name]);
+  };
+
+  if (review) {
+    return (
+      <div className="space-y-5 p-6">
+        <div className="line pr-8">
+          <Button variant="light" size="icon" onClick={() => setReview(null)} aria-label="Back">
+            <ArrowLeft />
+          </Button>
+          <h2>Set up {review.title}</h2>
+        </div>
+        <SetupSteps setup={review} />
+        <Button onClick={() => start(["add", review.name])}>Connect</Button>
+      </div>
+    );
+  }
 
   if (another) {
     const app = catalog?.find((a) => a.name === another);
@@ -83,6 +104,7 @@ export default function AddDialog({ preset }: { preset: string | null }) {
           <span className="text-[14px] font-semibold">Another {app?.title ?? another} account</span>
         </div>
         <div className="px-6 pt-4 pb-5">
+          {app?.community && <div className="mb-4 space-y-3"><SetupSteps setup={app} /></div>}
           <div className="mb-1.5 text-[12.5px] font-medium">Name it</div>
           <Input
             autoFocus
@@ -182,6 +204,7 @@ export default function AddDialog({ preset }: { preset: string | null }) {
             >
               <AppIcon small name={a.name} />
               <span className="w-32 shrink-0 truncate font-medium">{a.title}</span>
+              {a.community && <Badge tone="warning">Community</Badge>}
               <span className="min-w-0 flex-1 truncate text-[12px] text-default-500">{a.about}</span>
               {a.added && (
                 <span className={cn("shrink-0 text-[11.5px] text-default-400", sel === i && "text-primary")}>

@@ -11,7 +11,7 @@ export function Switch({ on, onChange, disabled }: { on: boolean; onChange: (on:
       onClick={() => onChange(!on)}
       className={cn(
         "relative h-5 w-9 shrink-0 rounded-full transition-colors duration-200 disabled:opacity-40",
-        on ? "bg-primary" : "bg-default-200 dark:bg-default-300",
+        on ? "bg-[#398342]" : "bg-default-200 dark:bg-default-300",
       )}
     >
       <span

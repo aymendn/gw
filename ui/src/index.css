@@ -6,14 +6,14 @@
 
 /* HeroUI's palette, on a tighter scale. */
 :root {
-  --background: #fbfbfc;
+  --background: #ffffff;
   --foreground: #19191d;
   --content1: #ffffff;
   --default-50: #fafafa;
   --default-100: #f4f4f5;
   --default-200: #e4e4e7;
   --default-300: #d4d4d8;
-  --default-400: #a1a1aa;
+  --default-400: #adadad;
   --default-500: #64646e;
   --primary: #3566cd;
   --primary-foreground: #ffffff;
@@ -21,8 +21,8 @@
   --success-ink: #08784b;
   --warning: #f5a524;
   --warning-ink: #925405;
-  --danger: #f31260;
-  --danger-ink: #f31260;
+  --danger: #eb3830;
+  --danger-ink: #eb3830;
   --divider: rgb(17 17 17 / 0.08);
   --shadow: 0 0 0 1px rgb(24 24 27 / 0.09), 0 2px 4px rgb(24 24 27 / 0.035);
   --term: #0b0b0d;
@@ -31,12 +31,12 @@
   --syn-code: #b4610e;
   --syn-link: #3566cd;
   --syn-quote: #71717a;
-  --syn-mark: #a1a1aa;
+  --syn-mark: #adadad;
   --syn-key: #7828c8;
   --syn-string: #08784b;
   --syn-secret: #925405;
   --syn-number: #c20e4d;
-  --syn-comment: #a1a1aa;
+  --syn-comment: #adadad;
   --syn-line: rgb(0 0 0 / 0.025);
   --syn-selection: rgb(0 111 238 / 0.18);
 }
@@ -44,18 +44,18 @@
 .dark {
   color-scheme: dark;
   --primary: #90b5ff;
-  --background: #09090b;
-  --foreground: #ecedee;
-  --content1: #111114;
-  --default-50: #0e0e10;
-  --default-100: #18181c;
-  --default-200: #27272a;
-  --default-300: #3f3f46;
-  --default-400: #81818b;
-  --default-500: #a1a1aa;
+  --background: #181818;
+  --foreground: #fafafa;
+  --content1: #202020;
+  --default-50: #1c1c1c;
+  --default-100: #252525;
+  --default-200: #373737;
+  --default-300: #505050;
+  --default-400: #969696;
+  --default-500: #adadad;
   --success-ink: #45d483;
   --warning-ink: #f7b750;
-  --danger-ink: #f54180;
+  --danger-ink: #ff5249;
   --divider: rgb(255 255 255 / 0.08);
   --shadow: 0 0 0 1px rgb(255 255 255 / 0.095), 0 2px 5px rgb(0 0 0 / 0.18);
   --term: #0b0b0d;
@@ -63,8 +63,8 @@
   --syn-strong: #ffffff;
   --syn-code: #f7b750;
   --syn-link: #66aaf9;
-  --syn-quote: #a1a1aa;
-  --syn-mark: #81818b;
+  --syn-quote: #adadad;
+  --syn-mark: #969696;
   --syn-key: #c9a9e9;
   --syn-string: #74dfa2;
   --syn-secret: #f7b750;
@@ -221,14 +221,14 @@
     @apply flex flex-wrap items-center gap-3 rounded-xl border border-warning/20 bg-warning/10 p-3 text-sm text-warning-ink;
   }
   .segments {
-    @apply flex w-fit max-w-full overflow-x-auto rounded-xl bg-default-100 p-1;
+    @apply flex w-fit max-w-full overflow-x-auto gap-0.5;
   }
   .segments button,
   .filters button {
-    @apply whitespace-nowrap rounded-lg px-3 py-1.5 text-[12.5px] font-medium text-default-500 hover:text-foreground;
+    @apply whitespace-nowrap rounded-[10px] px-2.5 py-1.5 text-[13px] font-medium text-default-500 hover:text-foreground;
   }
   .segments button[aria-pressed="true"] {
-    @apply bg-content1 text-foreground shadow-card dark:bg-default-200;
+    @apply bg-default-100 text-foreground;
   }
   .filters {
     @apply flex flex-wrap gap-1;

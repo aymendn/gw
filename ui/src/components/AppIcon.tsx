@@ -1,48 +1,8 @@
 import { useState } from "react";
 
-const colors: Record<string, string> = {
-  gmail: "#e94235",
-  calendar: "#4285f4",
-  drive: "#159763",
-  "google-tasks": "#246beb",
-  youtube: "#f00",
-  notion: "#151515",
-  clickup: "#834fff",
-  linear: "#5e6ad2",
-  atlassian: "#1868db",
-  ticktick: "#4967eb",
-  todoist: "#e44332",
-  apify: "#ff8a29",
-  github: "#202127",
-  slack: "#611f69",
-  figma: "#161616",
-  canva: "#00aabb",
-  airtable: "#f59f00",
-  dropbox: "#0061ff",
-  stripe: "#635bff",
-  supabase: "#16aa76",
-  vercel: "#111",
-  exa: "#1756f6",
-  firecrawl: "#fb6012",
-  context7: "#108447",
-  cloudflare: "#f48120",
-  sentry: "#46315c",
-  posthog: "#ed5521",
-  hubspot: "#ff754d",
-  granola: "#577842",
-  fireflies: "#943cda",
-  miro: "#ffc900",
-  webflow: "#146ef5",
-  monday: "#e94068",
-  "claude-code": "#d97757",
-  codex: "#148877",
-  cursor: "#141414",
-  opencode: "#555",
-  "gemini-cli": "#4982ef",
-};
 const marks: Record<string, React.ReactNode> = {
   github: (
-    <svg viewBox="0 0 16 16" fill="white">
+    <svg viewBox="0 0 16 16" fill="currentColor">
       <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
     </svg>
   ),
@@ -70,7 +30,7 @@ const marks: Record<string, React.ReactNode> = {
   ),
   dropbox: (
     <path
-      fill="white"
+      fill="#0061ff"
       d="M6 2l6 4-6 4-6-4zm12 0 6 4-6 4-6-4zM6 10l6 4-6 4-6-4zm12 0 6 4-6 4-6-4zm-6 5 6 4-6 4-6-4z"
     />
   ),
@@ -115,8 +75,8 @@ const marks: Record<string, React.ReactNode> = {
       ))}
     </>
   ),
-  vercel: <path d="M12 2 24 22H0Z" fill="white" />,
-  todoist: <path d="m2 6 6 3 14-7M2 12l6 3 14-7M2 18l6 3 14-7" stroke="white" strokeWidth="2" fill="none" />,
+  vercel: <path d="M12 2 24 22H0Z" fill="#111" />,
+  todoist: <path d="m2 6 6 3 14-7M2 12l6 3 14-7M2 18l6 3 14-7" stroke="#e44332" strokeWidth="2" fill="none" />,
   clickup: (
     <>
       <path d="m5 10 7-6 7 6" stroke="#ff486c" strokeWidth="4" fill="none" />
@@ -124,7 +84,7 @@ const marks: Record<string, React.ReactNode> = {
     </>
   ),
   notion: (
-    <text x="2" y="21" fontFamily="serif" fontWeight="bold" fontSize="26" fill="white">
+    <text x="2" y="21" fontFamily="serif" fontWeight="bold" fontSize="26" fill="#151515">
       N
     </text>
   ),
@@ -144,21 +104,19 @@ function IconImage({ fallback, url, id }: { fallback: React.ReactNode; url?: str
 
 export default function AppIcon({ name, small = false, url }: { name: string; small?: boolean; url?: string | null }) {
   const id = name.toLowerCase().replace(/^google-(drive|calendar)$/, "$1");
-  const bg = ["gmail", "drive", "youtube", "clickup", "google-tasks", "slack", "calendar"].includes(id)
-    ? "white"
-    : (colors[id] ?? "#66738b");
   return (
     <span
       aria-hidden
       className={
-        "grid shrink-0 place-items-center font-bold tracking-tight shadow-card " +
-        (small ? "size-7 rounded-lg text-sm" : "size-11 rounded-xl text-xl")
+        "grid shrink-0 place-items-center font-bold tracking-tight ring-1 ring-inset ring-divider " +
+        (["gmail","drive","calendar","youtube","github","clickup","slack","figma"].includes(id) ? "text-foreground " : "bg-white text-black ") +
+        (small ? "size-7 rounded-lg text-sm" : "size-10 rounded-[10px] text-xl")
       }
-      style={{ background: bg, color: id === "miro" ? "black" : "white" }}
+
     >
-      <IconImage key={id + (url ?? "")} id={id} url={url} fallback={marks[id] ? (
+      {marks[id] && !url ? <svg viewBox="0 0 24 24" className="w-[68%]">{marks[id]}</svg> : <IconImage key={id + (url ?? "")} id={id} url={url} fallback={marks[id] ? (
         <svg viewBox="0 0 24 24" className="w-[68%]">{marks[id]}</svg>
-      ) : id[0]?.toUpperCase()} />
+      ) : id[0]?.toUpperCase()} />}
     </span>
   );
 }

@@ -1,5 +1,5 @@
-import { Fragment, useEffect, useState } from "react";
-import { ArrowUpRight, Moon, Sun } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Blocks, BookOpen, Bot, Activity as Pulse, Settings, ArrowUpRight, Moon, Sun } from "lucide-react";
 import { prefetch, useApi, type State } from "./api";
 import { RunProvider } from "./run";
 import { preloadEditor } from "./components/code";
@@ -68,7 +68,7 @@ export default function App() {
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       const typing = (e.target as HTMLElement).closest("input, textarea, select, [contenteditable]");
-      if (e.key === "Escape" && !typing && route.length > 1 && route[0] !== "apps") return up();
+      if (e.key === "Escape" && !typing && route.length > 1 && (route[0] !== "apps" || route[1] !== "add")) return up();
       if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
       const n = Number(e.key);
       if (n >= 1 && n <= TABS.length) go(TABS[n - 1]);
@@ -85,43 +85,23 @@ export default function App() {
 
   return (
     <RunProvider>
-      <div className="mx-auto flex min-h-dvh max-w-[1080px] flex-col px-4 pb-40">
-        <header className="sticky top-0 z-10 -mx-4 flex min-h-16 flex-wrap items-center py-2 gap-3 bg-background/80 px-4 backdrop-blur-xl">
-          <div className="flex min-w-0 flex-1 items-baseline gap-1.5 font-mono text-[13px]">
-            <button
-              className="flex items-center gap-2 self-center font-semibold tracking-tight"
-              onClick={() => go("apps")}
-            >
-              <Logo size={22} />
-              gw
-            </button>
-            {route.length > 1 &&
-              route.map((seg, i) => (
-                <Fragment key={i}>
-                  <span className="text-default-400">›</span>
-                  <button
-                    className={cn(
-                      "truncate",
-                      i === route.length - 1 ? "text-foreground" : "text-default-500 hover:text-foreground",
-                    )}
-                    onClick={() => go(route.slice(0, i + 1).join("/"))}
-                  >
-                    {seg}
-                  </button>
-                </Fragment>
-              ))}
-          </div>
-          <nav className="max-md:order-last max-md:w-full overflow-x-auto sm:justify-center flex gap-0.5 rounded-xl bg-default-100 p-[3px]">
+      <div className="min-h-dvh md:flex bg-default-100">
+        <header className="flex flex-wrap items-center gap-3 p-3 md:sticky md:top-0 md:h-dvh md:w-[clamp(210px,17.4vw,300px)] md:shrink-0 md:flex-col md:items-stretch md:pt-8">
+          <button className="flex items-center gap-2 px-3 text-base font-medium" onClick={() => go("apps")}>
+            <Logo size={21} /> gw
+          </button>
+          <nav className="flex w-full overflow-auto max-md:order-last md:mt-6 md:flex-col">
             {TABS.map((t, i) => (
               <button
                 key={t}
                 aria-current={tab === t ? "page" : undefined}
                 onClick={() => go(t)}
                 className={cn(
-                  "group capitalize flex h-8 max-sm:px-2 items-center gap-1.5 rounded-[9px] px-3 text-[12px] font-medium text-default-500 hover:text-foreground",
-                  tab === t && "bg-content1 text-foreground shadow-card dark:bg-default-300/70",
+                  "group capitalize flex h-9 max-sm:px-2 items-center gap-2.5 rounded-[11px] px-3 text-sm hover:bg-default-200/60",
+                  tab === t && "bg-default-200",
                 )}
               >
+                {[Blocks, BookOpen, Bot, Pulse, Settings].map((Icon, index) => index === i && <Icon key={t} className="size-4 max-md:hidden" />)}
                 {t}
                 {t === "agents" && !!state?.agent_conflicts && (
                   <span className="rounded-full bg-warning/15 text-warning-ink px-1.5">
@@ -130,7 +110,7 @@ export default function App() {
                 )}
                 <kbd
                   className={cn(
-                    "hidden font-mono text-[10px] text-default-400 sm:inline",
+                    "ml-auto hidden font-mono text-[10px] text-default-400 sm:inline",
                     tab !== t && "opacity-0 group-hover:opacity-100",
                   )}
                 >
@@ -139,7 +119,7 @@ export default function App() {
               </button>
             ))}
           </nav>
-          <div className="flex flex-1 items-center justify-end gap-1.5">
+          <div className="flex items-center justify-end gap-1.5 max-md:ml-auto md:mt-auto md:justify-between">
             <span
               className="hidden items-center gap-1.5 font-mono text-[11px] text-default-500 sm:flex"
               title={state?.service}
@@ -165,20 +145,20 @@ export default function App() {
           </div>
         </header>
 
-        <main key={page} className="mt-6 animate-page">
+        <main key={page} className="relative min-w-0 flex-1 rounded-xl bg-background px-5 pt-8 pb-32 md:px-10 md:pt-28"><div className="mx-auto max-w-[820px]">
           {error && (
             <p role="alert" className="notice">
               {error.message}
             </p>
           )}
-          <h1 className="mb-5 text-3xl font-semibold capitalize tracking-tight">{tab}</h1>
+          {tab !== "apps" && <h1 className="mb-8 text-2xl font-medium capitalize tracking-tight">{tab}</h1>}
           {tab === "apps" && <Apps state={state} route={rest} />}
           {tab === "skills" && <SkillsView name={rest.join("/") || null} />}
           {tab === "activity" && <Activity />}
           {tab === "agents" && <Agents />}
           {tab === "config" && <ConfigView secrets={page === "keys"} />}
           {!TABS.includes(tab as (typeof TABS)[number]) && <Apps state={state} route={[]} />}
-        </main>
+        </div></main>
       </div>
     </RunProvider>
   );

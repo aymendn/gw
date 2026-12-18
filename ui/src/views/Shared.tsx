@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { post, type AppRow } from "@/api";
+import { post, type AppRow, type CatalogApp } from "@/api";
 import { useRun } from "@/run";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -71,5 +71,35 @@ export function Snippet({ text }: { text: string }) {
         {label}
       </Button>
     </div>
+  );
+}
+
+export function SetupSteps({ setup }: { setup: CatalogApp }) {
+  return (
+    <>
+      {setup.community && (
+        <div className="space-y-2 rounded-xl bg-warning/10 p-3 text-sm">
+          <Badge tone="warning">Community</Badge>
+          <p>
+            Maintained by{" "}
+            <a className="break-words underline" href={`https://github.com/${setup.community}`} target="_blank" rel="noreferrer">
+              {setup.community}
+            </a>
+            . This third-party server runs locally and can access the credentials or files you provide.
+          </p>
+        </div>
+      )}
+      <ol className="list-decimal space-y-3 pl-5 text-sm leading-6">
+        {setup.setup.map((step) => (
+          <li className="break-words" key={step}>
+            {step.split(/(https:\/\/[^\s]+)/).map((part, i) =>
+              part.startsWith("https://") ? (
+                <a key={i} href={part} target="_blank" rel="noreferrer" className="underline">{part}</a>
+              ) : part,
+            )}
+          </li>
+        ))}
+      </ol>
+    </>
   );
 }

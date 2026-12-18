@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { Ellipsis, ChevronRight, Download, Plus, RotateCw, Square, Trash2, Wrench } from "lucide-react";
 import {
-  dotOf,
   fixOf,
   patch,
   refreshAll,
@@ -20,7 +19,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { Dot, Skeleton } from "@/components/ui/section";
+import { Skeleton } from "@/components/ui/section";
 import AppIcon from "@/components/AppIcon";
 import { Reconnect, Status } from "./Shared";
 import Playground from "./Playground";
@@ -49,13 +48,17 @@ export default function AppDialog({ id, state }: { id: string; state?: State }) 
   const own = skills?.apps.find((a) => a.app === id) ?? skills?.apps.find((a) => a.app === app.app);
   const fix = fixOf(app.problem);
   return (
-    <div className="space-y-5 p-5 sm:p-6">
-      <div className="line flex-wrap pr-9">
+    <div className="space-y-6">
+      <button className="line text-default-500 hover:text-foreground md:absolute md:top-14 md:left-8" onClick={() => go("apps")}>
+        Apps <ChevronRight className="size-4" /> <span className="text-foreground">{app.title || app.app}</span>
+      </button>
+      <div className="line flex-wrap [&>span:first-child]:size-16 [&>span:first-child]:rounded-2xl">
         <AppIcon name={app.app} url={app.icon_url} />
         <div className="min-w-40 flex-1">
-          <h2 className="truncate">{app.title || app.app}</h2>
+          <h2 className="truncate text-xl font-medium">{app.title || app.app}</h2>
           <p className="muted">{app.about || app.app}</p>
         </div>
+        {app.community && <Badge tone="warning">Community</Badge>}
         <Status rows={[app]} />
         <Reconnect app={app} />
         <div className="relative">
@@ -85,25 +88,6 @@ export default function AppDialog({ id, state }: { id: string; state?: State }) 
           )}
         </div>
       </div>
-      <div className="border-t border-divider pt-4">
-        <div className="mb-2 text-xs font-medium text-default-500">Selected account</div>
-        <label className="flex items-center gap-3 rounded-xl border border-divider px-3 py-2">
-          <Dot tone={dotOf(app)} />
-          <select
-            aria-label="Selected account"
-            value={id}
-            onChange={(e) => { toggle(false); go("apps/" + e.target.value, true); }}
-            className="min-w-0 flex-1 bg-transparent text-sm outline-none"
-          >
-            {siblings.map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.alias || a.id}{a.identity ? ` · ${a.identity}` : ""}{a.default ? " · Default" : ""}
-              </option>
-            ))}
-          </select>
-          <span className="text-xs text-default-500">Switch account</span>
-        </label>
-      </div>
       {(app.problem || app.auth_warning) && (
         <div className="notice">
           {app.problem || app.auth_warning}
@@ -129,57 +113,62 @@ export default function AppDialog({ id, state }: { id: string; state?: State }) 
           </button>
         ))}
       </div>
+      {tab !== 0 && siblings.length > 1 && (
+        <label className="line text-default-500">
+          Account
+          <select className="min-w-0 rounded-[10px] border border-divider bg-content1 px-3 py-2 text-foreground"
+            value={id} onChange={e => { toggle(false); go("apps/" + e.target.value, true); }}>
+            {siblings.map(s => <option key={s.id} value={s.id}>{s.identity || s.alias || s.id}</option>)}
+          </select>
+        </label>
+      )}
       {error && <p role="alert">{error.message}</p>}
       <div key={id} className="space-y-5">
         {tab === 0 && (
           <>
             
-            {app && (
-              <Section title="accounts" count={siblings.length}>
-                <div className="overflow-hidden rounded-xl bg-default-50 dark:bg-default-100/60">
-                  {siblings.map((s) => (
-                    <button
-                      key={s.id}
-                      onClick={() => s.id !== id && go(`apps/${s.id}`, true)}
-                      className={cn(
-                        "flex min-h-14 w-full items-center gap-3 border-b border-divider px-3 py-2 text-left last:border-b-0",
-                        s.id === id ? "cursor-default" : "hover:bg-default-100",
-                      )}
-                    >
-                      <Dot tone={dotOf(s)} />
-                      <span className="min-w-0"><span className="block text-sm font-medium">{s.identity || s.alias || s.id}</span>{s.identity && <span className="block text-xs text-default-500">{s.alias || s.id}</span>}</span>
-                      {s.id === id && <span className="text-[11px] text-default-400">this one</span>}
-                      <span className="flex-1" />
-                      {s.default && siblings.length > 1 && <Badge tone="success">default</Badge>}
-                    </button>
-                  ))}
-                </div>
-                <div className="mt-2 flex items-center gap-3 text-[12px] text-default-500">
-                  <span className="flex-1">
-                    {siblings.length > 1
-                      ? siblings.some((s) => s.default)
-                        ? "Agents use the default unless you name another, by its alias."
-                        : "No default yet: agents will ask you which account to use."
-                      : "Want a second account? Add it and give it an alias, like work."}
-                  </span>
-                  <Button variant="light" onClick={() => go(`apps/add/${app.app}`)}>
-                    <Plus />
-                    Add account
-                  </Button>
-                </div>
-              </Section>
-            )}
-
-            <details className="border-y border-divider py-3">
-              <summary className="cursor-pointer text-sm font-medium">Edit app details</summary>
+            <Section title="Connected accounts">
+              <div className="border-t border-divider">
+                {siblings.map((s, i) => (
+                  <button key={s.id} aria-pressed={s.id === id}
+                    onClick={() => { toggle(false); go("apps/" + s.id, true); }}
+                    className="flex min-h-16 w-full items-center gap-3 border-b border-divider py-3 text-left hover:bg-default-100">
+                    <span className={cn("grid size-9 shrink-0 place-items-center rounded-full text-lg text-white", i % 2 ? "bg-orange-700" : "bg-orange-600")}>
+                      {(s.identity || s.alias || s.id)[0]}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate font-medium">{s.identity || s.alias || s.id}</span>
+                      <span className="block truncate text-default-500">{s.identity ? s.alias || s.id : s.app}{s.default && " (Default)"}{!s.enabled && " · Disabled"}</span>
+                    </span>
+                    {s.id === id ? <span className="text-xs text-default-500">Selected</span> : <ChevronRight className="size-4 text-default-400" />}
+                  </button>
+                ))}
+                <button className="line min-h-16 w-full hover:bg-default-100" onClick={() => go("apps/add/" + app.app)}>
+                  <span className="grid size-9 place-items-center rounded-full bg-default-100"><Plus className="size-4" /></span>
+                  Connect another account
+                </button>
+              </div>
+            </Section>
+            <Section title="About">
+              <dl>
+                {Object.entries({Category: app.category, Authentication: app.auth_kind === "oauth" ? "OAuth" : app.auth_kind, Tools: app.tools ?? "Not indexed", Skills: app.skills}).map(([label, value]) => (
+                  <div key={label} className="grid grid-cols-[minmax(125px,26%)_1fr] border-t border-divider py-5">
+                    <dt className="text-default-500">{label}</dt><dd>{value || (value === 0 ? 0 : "—")}</dd>
+                  </div>
+                ))}
+              </dl>
+            </Section>
+            <details className="border-y border-divider py-4">
+              <summary className="cursor-pointer font-medium">Edit app details</summary>
               <div className="pt-4"><AppMetadata app={app} /></div>
             </details>
-            <Section title="Account settings">
+            <details className="pb-4">
+              <summary className="cursor-pointer font-medium">Account settings · {app.alias || id}</summary>
               <div className="border-t border-divider pt-4"><Edit app={app} siblings={siblings} /></div>
-            </Section>
+            </details>
 
             {detail && detail.calls.length > 0 && (
-              <Section title="recent calls" count={detail.calls.length}>
+              <Section title="Recent calls" count={detail.calls.length}>
                 <div className="overflow-hidden rounded-xl bg-default-50 dark:bg-default-100/60">
                   {detail.calls.slice(0, 5).map((e, i) => (
                     <CallRow key={`${e.at}-${i}`} e={e} app={false} />
@@ -288,7 +277,7 @@ function Section({
 }) {
   return (
     <section>
-      <div className="mb-1.5 flex h-6 items-center gap-2 font-medium capitalize">
+      <div className="mb-1.5 flex h-6 items-center gap-2 font-medium text-base">
         {title}
         {count !== undefined && <span className="text-default-400">{count}</span>}
         <div className="ml-auto flex items-center gap-1">{right}</div>
