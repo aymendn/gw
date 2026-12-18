@@ -23,6 +23,7 @@ use tokio::task::JoinSet;
 
 use crate::config::{Config, ConfirmMode, Server, UseWhen};
 use crate::downstream::{Manager, NeedsSignIn};
+use crate::firewall::{self, TaintTracker};
 use crate::home::GwHome;
 use crate::human::{self, Answer};
 use crate::index::Index;
@@ -461,6 +462,8 @@ pub struct Gateway {
     pub manager: Arc<Manager>,
     /// App names (not server IDs) whose notes this client has been given.
     introduced: Arc<Mutex<HashSet<String>>>,
+    /// Per-client taint state shared across connections to this service.
+    taint: Arc<TaintTracker>,
 }
 
 #[cfg(test)]
@@ -713,12 +716,18 @@ impl Gateway {
             home: home.clone(),
             manager,
             introduced: Arc::default(),
+            taint: Arc::new(TaintTracker::new()),
         }
     }
 
     /// The same gateway for another client.
     pub fn for_client(&self) -> Self {
-        Self::new(&self.home, self.manager.clone())
+        Self {
+            home: self.home.clone(),
+            manager: self.manager.clone(),
+            introduced: Arc::default(),
+            taint: self.taint.clone(),
+        }
     }
 
     /// Apps that won't work right now, and why. Starts nothing.
@@ -1473,21 +1482,343 @@ impl Gateway {
         Ok(result)
     }
 
-    fn budget_result(&self, config: &Config, server: &Server, result: &mut CallToolResult) {
-        let limit = server
-            .max_response_chars
-            .unwrap_or(config.max_response_chars);
-        for block in &mut result.content {
-            if let ContentBlock::Text(tc) = block {
-                tc.text = compact_and_budget(&self.home, &tc.text, limit);
-            }
-        }
-    }
-
     fn record_audit(&self, entry: &audit::Entry) {
         if let Err(e) = audit::append(&self.home, entry) {
             eprintln!("gw: audit log: {e:#}");
         }
+    }
+
+    fn record_call_audit(
+        &self,
+        client: &str,
+        tool: String,
+        args: Vec<String>,
+        result: String,
+        began: Instant,
+    ) {
+        self.record_audit(&audit::Entry {
+            at: audit::now(),
+            client: client.to_owned(),
+            tool,
+            args,
+            result,
+            ms: began.elapsed().as_millis() as u64,
+        });
+    }
+
+    fn load_firewall_secrets(&self, config: &Config) -> Arc<Vec<String>> {
+        let fw = &config.firewall;
+        if fw.enabled && (fw.block_secret_egress || fw.redact_secret_ingress) {
+            Arc::new(firewall::collect_secrets(&self.home))
+        } else {
+            Arc::new(Vec::new())
+        }
+    }
+
+    fn resolve_logged_tool(
+        &self,
+        config: &Config,
+        tool_id: &str,
+        account: Option<&str>,
+    ) -> (String, Option<String>) {
+        let index = Index::load(&self.home);
+        // Logged as the account it went to.
+        match tool_id.split_once('.') {
+            Some((service, name)) => {
+                match accounts::resolve_with_index(config, &index, service, account) {
+                    Ok(id) => (format!("{id}.{name}"), Some(id)),
+                    // Left as asked, so the same error reaches the agent.
+                    Err(_) => (tool_id.to_owned(), account.map(str::to_owned)),
+                }
+            }
+            None => (tool_id.to_owned(), account.map(str::to_owned)),
+        }
+    }
+
+    fn is_session_tainted(&self, config: &Config, client: &str) -> bool {
+        let fw = &config.firewall;
+        fw.enabled
+            && fw.taint_confirm_writes
+            && self
+                .taint
+                .is_tainted(client, Duration::from_secs(fw.taint_ttl_secs))
+    }
+
+    /// Unified pre-call pipeline hook shared by single `gw_call` and `call_batch`:
+    /// 1. Outbound secret egress check (`firewall::check_outbound_args`)
+    /// 2. Tool lookup (`self.find`)
+    /// 3. Policy evaluation (`policy::decide_for_client` — Wave 2 hook for argument-scoped policy)
+    /// 4. Per-session taint escalation for write tools (`TaintTracker`)
+    async fn pre_call_check(
+        &self,
+        config: &Config,
+        tool_id: &str,
+        account: Option<&str>,
+        args: JsonObject,
+        client: &str,
+        secrets: &[String],
+    ) -> PreCallDecision {
+        let began = Instant::now();
+        let arg_keys: Vec<String> = args.keys().cloned().collect();
+        let (logged_tool, resolved_account) = self.resolve_logged_tool(config, tool_id, account);
+
+        // 1. Outbound secret egress check runs before dispatch (even for read tools).
+        if config.firewall.enabled && config.firewall.block_secret_egress {
+            let args_val = Value::Object(args.clone());
+            if let Err(reason) = firewall::check_outbound_args(&args_val, secrets) {
+                return PreCallDecision::Blocked {
+                    logged_tool,
+                    arg_keys,
+                    began,
+                    outcome: "denied".to_owned(),
+                    needs_auth_message: None,
+                    error: reason,
+                };
+            }
+        }
+
+        // 2. Tool lookup (starts server if unindexed; hides denied tools).
+        let (server_id, tool) = match self
+            .find(
+                config,
+                &logged_tool,
+                resolved_account.as_deref(),
+                Some(client),
+            )
+            .await
+        {
+            Ok(found) => found,
+            Err(e) => {
+                if let Some(NeedsSignIn(need_id)) = e.downcast_ref::<NeedsSignIn>()
+                    && config.server(need_id).is_ok_and(Server::uses_browser)
+                    && let Ok(msg) = self.connect_link_response(config, need_id).await
+                {
+                    return PreCallDecision::Blocked {
+                        logged_tool,
+                        arg_keys,
+                        began,
+                        outcome: "needs-auth".to_owned(),
+                        needs_auth_message: Some(msg),
+                        error: format!("{e:#}"),
+                    };
+                }
+                let outcome = if e.is::<Hidden>() { "denied" } else { "error" };
+                return PreCallDecision::Blocked {
+                    logged_tool,
+                    arg_keys,
+                    began,
+                    outcome: outcome.to_owned(),
+                    needs_auth_message: None,
+                    error: format!("{e:#}"),
+                };
+            }
+        };
+
+        let server = match config.server(&server_id) {
+            Ok(s) => s,
+            Err(e) => {
+                return PreCallDecision::Blocked {
+                    logged_tool,
+                    arg_keys,
+                    began,
+                    outcome: "error".to_owned(),
+                    needs_auth_message: None,
+                    error: format!("{e:#}"),
+                };
+            }
+        };
+
+        // 3. Policy evaluation (hook point for argument-scoped policies).
+        let mut decision = policy::decide_for_client(config.confirm, server, &tool, Some(client));
+        let is_read = is_read_only(&tool);
+
+        // 4. Taint escalation for write tools when the session recently read untrusted data.
+        let mut reason = None;
+        if !is_read && decision == Decision::Allow && self.is_session_tainted(config, client) {
+            decision = Decision::Confirm;
+            reason = Some(firewall::TAINT_CONFIRM_REASON.to_owned());
+        }
+
+        let prepared = PreparedCall {
+            server_id,
+            tool,
+            args,
+            logged_tool,
+            arg_keys,
+            is_read,
+            began,
+        };
+
+        match decision {
+            Decision::Allow => PreCallDecision::Allow(prepared),
+            Decision::Confirm => PreCallDecision::Confirm {
+                call: prepared,
+                reason,
+            },
+            Decision::Deny => PreCallDecision::Blocked {
+                logged_tool: prepared.logged_tool,
+                arg_keys: prepared.arg_keys,
+                began: prepared.began,
+                outcome: "denied".to_owned(),
+                needs_auth_message: None,
+                error: format!(
+                    "{} has no tool named {} (use gw_search)",
+                    prepared.server_id, prepared.tool.name
+                ),
+            },
+        }
+    }
+
+    /// Unified post-call pipeline hook shared by single `gw_call` and `call_batch`:
+    /// 1. Redact inbound secrets & common token patterns (`firewall::redact_inbound_text`)
+    /// 2. Strip invisible & bidi-override characters (`firewall::strip_invisible`)
+    /// 3. Minify JSON and enforce response character budget (`compact_and_budget`)
+    /// 4. Frame untrusted external data for read tools (`firewall::frame_untrusted`)
+    /// 5. Mark session tainted for read tools (`TaintTracker::mark_tainted`)
+    fn post_call_filter(
+        &self,
+        config: &Config,
+        server: &Server,
+        is_read: bool,
+        client: &str,
+        secrets: &[String],
+        result: &mut CallToolResult,
+    ) -> PostCallStats {
+        let limit = server
+            .max_response_chars
+            .unwrap_or(config.max_response_chars);
+        let fw = &config.firewall;
+        let mut stats = PostCallStats::default();
+        let should_frame = fw.enabled && fw.frame_untrusted_output && is_read;
+        for block in &mut result.content {
+            if let ContentBlock::Text(tc) = block {
+                let mut text = std::mem::take(&mut tc.text);
+                if fw.enabled && fw.redact_secret_ingress {
+                    let (redacted, count) = firewall::redact_inbound_text(&text, secrets);
+                    text = redacted;
+                    stats.redactions += count;
+                }
+                if fw.enabled {
+                    text = firewall::strip_invisible(&text);
+                }
+                text = compact_and_budget(&self.home, &text, limit);
+                // Strip again after JSON compaction, which decodes JSON `\u200b`/`\u202e` escapes.
+                if fw.enabled {
+                    text = firewall::strip_invisible(&text);
+                }
+                if should_frame {
+                    text = firewall::frame_untrusted(&text);
+                    stats.framed = true;
+                }
+                tc.text = text;
+            }
+        }
+        if fw.enabled && is_read {
+            self.taint.mark_tainted(client);
+            stats.tainted = true;
+        }
+        stats
+    }
+
+    /// Dispatch a prepared tool call to its downstream server and run [`Self::post_call_filter`].
+    async fn dispatch_prepared(
+        &self,
+        config: &Config,
+        call: PreparedCall,
+        retry: bool,
+        client: &str,
+        secrets: &[String],
+    ) -> DispatchOutcome {
+        let PreparedCall {
+            server_id,
+            tool,
+            args,
+            logged_tool,
+            arg_keys,
+            is_read,
+            began,
+        } = call;
+        match self
+            .manager
+            .call_with_retry(config, &server_id, &tool.name, args, retry)
+            .await
+        {
+            Ok(mut result) => {
+                let stats = match config.server(&server_id) {
+                    Ok(server) => {
+                        self.post_call_filter(config, server, is_read, client, secrets, &mut result)
+                    }
+                    Err(_) => PostCallStats::default(),
+                };
+                let failed = result.is_error == Some(true);
+                DispatchOutcome::Result {
+                    server_id,
+                    logged_tool,
+                    arg_keys,
+                    began,
+                    outcome: if failed { "error" } else { "ok" }.to_owned(),
+                    result: Box::new(result),
+                    stats,
+                }
+            }
+            Err(e) => {
+                if let Some(NeedsSignIn(need_id)) = e.downcast_ref::<NeedsSignIn>()
+                    && config.server(need_id).is_ok_and(Server::uses_browser)
+                    && let Ok(msg) = self.connect_link_response(config, need_id).await
+                {
+                    return DispatchOutcome::NeedsAuth {
+                        logged_tool,
+                        arg_keys,
+                        began,
+                        message: msg,
+                    };
+                }
+                DispatchOutcome::Error {
+                    logged_tool,
+                    arg_keys,
+                    began,
+                    outcome: "error".to_owned(),
+                    error: format!("{e:#}"),
+                }
+            }
+        }
+    }
+
+    /// Prompt the user for confirmation and, if approved, dispatch through [`Self::dispatch_prepared`].
+    async fn confirm_and_dispatch(
+        &self,
+        config: &Config,
+        call: PreparedCall,
+        reason: Option<&str>,
+        client: &str,
+        secrets: &[String],
+        context: &RequestContext<RoleServer>,
+    ) -> DispatchOutcome {
+        let args_pretty = match serde_json::to_string_pretty(&call.args) {
+            Ok(s) => s,
+            Err(e) => {
+                return DispatchOutcome::Error {
+                    logged_tool: call.logged_tool,
+                    arg_keys: call.arg_keys,
+                    began: call.began,
+                    outcome: "error".to_owned(),
+                    error: format!("{e:#}"),
+                };
+            }
+        };
+        let question = confirmation_question(&call.logged_tool, &args_pretty, reason);
+        let answer = ask(question, context).await;
+        if let Some((label, message)) = refusal_for_answer(answer) {
+            return DispatchOutcome::Error {
+                logged_tool: call.logged_tool,
+                arg_keys: call.arg_keys,
+                began: call.began,
+                outcome: label.to_owned(),
+                error: message.to_owned(),
+            };
+        }
+        self.dispatch_prepared(config, call, false, client, secrets)
+            .await
     }
 
     async fn call(
@@ -1499,127 +1830,77 @@ impl Gateway {
         client: &str,
         context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResult> {
-        let began = Instant::now();
-        let index = Index::load(&self.home);
-        // Logged as the account it went to.
-        let (resolved_tool_id, resolved_account) = match tool_id.split_once('.') {
-            Some((service, name)) => {
-                match accounts::resolve_with_index(config, &index, service, account) {
-                    Ok(id) => (format!("{id}.{name}"), Some(id)),
-                    // Left as asked, so the same error reaches the agent.
-                    Err(_) => (tool_id.to_owned(), account.map(str::to_owned)),
-                }
-            }
-            None => (tool_id.to_owned(), account.map(str::to_owned)),
-        };
-        let mut entry = audit::Entry {
-            at: audit::now(),
-            client: client.to_owned(),
-            tool: resolved_tool_id.clone(),
-            args: args.keys().cloned().collect(),
-            result: String::new(),
-            ms: 0,
-        };
-        let result = self
-            .checked_call(
-                config,
-                &resolved_tool_id,
-                resolved_account.as_deref(),
-                args,
-                client,
-                &mut entry.result,
-                context,
-            )
-            .await;
-        if entry.result.is_empty() {
-            let failed = result.as_ref().map_or(true, |r| r.is_error == Some(true));
-            entry.result = if failed { "error" } else { "ok" }.into();
-        }
-        entry.ms = began.elapsed().as_millis() as u64;
-        self.record_audit(&entry);
-        result
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn checked_call(
-        &self,
-        config: &Config,
-        tool_id: &str,
-        account: Option<&str>,
-        args: JsonObject,
-        client: &str,
-        outcome: &mut String,
-        context: &RequestContext<RoleServer>,
-    ) -> Result<CallToolResult> {
-        let (id, tool) = match self.find(config, tool_id, account, Some(client)).await {
-            Ok(found) => found,
-            Err(e) => {
-                if let Some(NeedsSignIn(need_id)) = e.downcast_ref::<NeedsSignIn>()
-                    && config.server(need_id).is_ok_and(Server::uses_browser)
-                {
-                    *outcome = "needs-auth".into();
-                    if let Ok(msg) = self.connect_link_response(config, need_id).await {
-                        return Ok(text(msg));
-                    }
-                }
-                if e.is::<Hidden>() {
-                    *outcome = "denied".into();
-                }
-                return Err(e);
-            }
-        };
-        let server = config.server(&id)?;
-        let decision = policy::decide_for_client(config.confirm, server, &tool, Some(client));
-        match decision {
-            Decision::Allow => {}
-            // `find` never returns a blocked tool.
-            Decision::Deny => unreachable!(),
-            Decision::Confirm => {
-                let args_pretty = serde_json::to_string_pretty(&args)?;
-                let answer = ask(policy::question(tool_id, &args_pretty), context).await;
-                let refusal = match answer {
-                    Answer::Approved => None,
-                    Answer::Declined => Some((
-                        "declined",
-                        "The user declined this call. Stop and ask them what they want.",
-                    )),
-                    Answer::TimedOut => Some((
-                        "no-answer",
-                        "The user didn't respond to the approval prompt, so nothing ran. Tell them.",
-                    )),
-                    Answer::Unavailable => Some((
-                        "no-answer",
-                        "This needs the user's approval, but there is no screen to ask on, so nothing ran.",
-                    )),
-                };
-                if let Some((label, message)) = refusal {
-                    *outcome = label.into();
-                    bail!("{message}");
-                }
-            }
-        }
-        let retry = decision == Decision::Allow;
-        let mut result = match self
-            .manager
-            .call_with_retry(config, &id, &tool.name, args, retry)
+        let secrets = self.load_firewall_secrets(config);
+        let dispatched = match self
+            .pre_call_check(config, tool_id, account, args, client, &secrets)
             .await
         {
-            Ok(r) => r,
-            Err(e) => {
-                if let Some(NeedsSignIn(need_id)) = e.downcast_ref::<NeedsSignIn>()
-                    && config.server(need_id).is_ok_and(Server::uses_browser)
-                {
-                    *outcome = "needs-auth".into();
-                    if let Ok(msg) = self.connect_link_response(config, need_id).await {
-                        return Ok(text(msg));
-                    }
+            PreCallDecision::Blocked {
+                logged_tool,
+                arg_keys,
+                began,
+                outcome,
+                needs_auth_message,
+                error,
+            } => {
+                self.record_call_audit(client, logged_tool, arg_keys, outcome, began);
+                if let Some(msg) = needs_auth_message {
+                    return Ok(text(msg));
                 }
-                return Err(e);
+                bail!("{error}");
+            }
+            PreCallDecision::Allow(prepared) => {
+                self.dispatch_prepared(config, prepared, true, client, &secrets)
+                    .await
+            }
+            PreCallDecision::Confirm { call, reason } => {
+                self.confirm_and_dispatch(
+                    config,
+                    call,
+                    reason.as_deref(),
+                    client,
+                    &secrets,
+                    context,
+                )
+                .await
             }
         };
-        self.budget_result(config, server, &mut result);
-        result.content.extend(self.introduce(config, &id));
-        Ok(result)
+
+        match dispatched {
+            DispatchOutcome::Result {
+                server_id,
+                logged_tool,
+                arg_keys,
+                began,
+                outcome,
+                result,
+                ..
+            } => {
+                let mut result = *result;
+                self.record_call_audit(client, logged_tool, arg_keys, outcome, began);
+                result.content.extend(self.introduce(config, &server_id));
+                Ok(result)
+            }
+            DispatchOutcome::NeedsAuth {
+                logged_tool,
+                arg_keys,
+                began,
+                message,
+            } => {
+                self.record_call_audit(client, logged_tool, arg_keys, "needs-auth".into(), began);
+                Ok(text(message))
+            }
+            DispatchOutcome::Error {
+                logged_tool,
+                arg_keys,
+                began,
+                outcome,
+                error,
+            } => {
+                self.record_call_audit(client, logged_tool, arg_keys, outcome, began);
+                bail!("{error}");
+            }
+        }
     }
 
     async fn call_batch(
@@ -1630,212 +1911,107 @@ impl Gateway {
         context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResult> {
         let total = items.len();
+        let secrets = self.load_firewall_secrets(config);
         let mut slots: Vec<Option<Value>> = vec![None; total];
         let mut touched_ids: Vec<String> = Vec::new();
-        let mut allow_queue: Vec<(usize, String, Tool, JsonObject, String)> = Vec::new();
-        let mut confirm_queue: Vec<(usize, String, Tool, JsonObject, String)> = Vec::new();
+        let mut allow_reads: Vec<(usize, PreparedCall)> = Vec::new();
+        let mut allow_writes: Vec<(usize, PreparedCall)> = Vec::new();
+        let mut confirm_queue: Vec<(usize, PreparedCall, Option<String>)> = Vec::new();
 
+        // Phase 1: run unified pre_call_check on every item in the batch.
         for (idx, item) in items.into_iter().enumerate() {
-            let began = Instant::now();
-            let arg_keys: Vec<String> = item.args.keys().cloned().collect();
-            let index = Index::load(&self.home);
-            let logged_tool = match item.tool_id.split_once('.') {
-                Some((service, name)) => match accounts::resolve_with_index(
-                    config,
-                    &index,
-                    service,
-                    item.account.as_deref(),
-                ) {
-                    Ok(id) => format!("{id}.{name}"),
-                    Err(_) => item.tool_id.clone(),
-                },
-                None => item.tool_id.clone(),
-            };
             match self
-                .find(config, &item.tool_id, item.account.as_deref(), Some(client))
+                .pre_call_check(
+                    config,
+                    &item.tool_id,
+                    item.account.as_deref(),
+                    item.args,
+                    client,
+                    &secrets,
+                )
                 .await
             {
-                Ok((id, tool)) => {
-                    let server = config.server(&id)?;
-                    let decision =
-                        policy::decide_for_client(config.confirm, server, &tool, Some(client));
-                    match decision {
-                        Decision::Allow => {
-                            allow_queue.push((idx, id, tool, item.args, logged_tool));
-                        }
-                        Decision::Confirm => {
-                            confirm_queue.push((idx, id, tool, item.args, logged_tool));
-                        }
-                        Decision::Deny => unreachable!(),
+                PreCallDecision::Allow(prepared) => {
+                    if prepared.is_read {
+                        allow_reads.push((idx, prepared));
+                    } else {
+                        allow_writes.push((idx, prepared));
                     }
                 }
-                Err(e) => {
-                    let (outcome, val) = if let Some(NeedsSignIn(need_id)) =
-                        e.downcast_ref::<NeedsSignIn>()
-                        && config.server(need_id).is_ok_and(Server::uses_browser)
-                    {
-                        let msg = self
-                            .connect_link_response(config, need_id)
-                            .await
-                            .unwrap_or_else(|_| format!("{e:#}"));
-                        (
-                            "needs-auth".to_owned(),
-                            json!({"tool": logged_tool, "ok": false, "needs_auth": true, "message": msg}),
-                        )
-                    } else {
-                        let outcome = if e.is::<Hidden>() { "denied" } else { "error" };
-                        (
-                            outcome.to_owned(),
-                            json!({"tool": logged_tool, "ok": false, "error": format!("{e:#}")}),
-                        )
+                PreCallDecision::Confirm { call, reason } => {
+                    confirm_queue.push((idx, call, reason));
+                }
+                PreCallDecision::Blocked {
+                    logged_tool,
+                    arg_keys,
+                    began,
+                    outcome,
+                    needs_auth_message,
+                    error,
+                } => {
+                    let val = match needs_auth_message {
+                        Some(msg) => {
+                            json!({"tool": logged_tool, "ok": false, "needs_auth": true, "message": msg})
+                        }
+                        None => json!({"tool": logged_tool, "ok": false, "error": error}),
                     };
-                    self.record_audit(&audit::Entry {
-                        at: audit::now(),
-                        client: client.to_owned(),
-                        tool: logged_tool,
-                        args: arg_keys,
-                        result: outcome,
-                        ms: began.elapsed().as_millis() as u64,
-                    });
+                    self.record_call_audit(client, logged_tool, arg_keys, outcome, began);
                     slots[idx] = Some(val);
                 }
             }
         }
 
-        // Run all Decision::Allow calls concurrently.
-        let mut join_set = JoinSet::new();
-        for (idx, id, tool, call_args, logged_tool) in allow_queue {
-            let gw = self.clone();
-            let config = config.clone();
-            let client_owned = client.to_owned();
-            join_set.spawn(async move {
-                let began = Instant::now();
-                let arg_keys: Vec<String> = call_args.keys().cloned().collect();
-                let res = gw
-                    .manager
-                    .call_with_retry(&config, &id, &tool.name, call_args, true)
-                    .await;
-                let (outcome, slot_val) = match res {
-                    Ok(mut call_res) => {
-                        if let Ok(server) = config.server(&id) {
-                            gw.budget_result(&config, server, &mut call_res);
-                        }
-                        let failed = call_res.is_error == Some(true);
-                        (
-                            if failed { "error" } else { "ok" }.to_owned(),
-                            batch_result_json(&logged_tool, &call_res),
-                        )
-                    }
-                    Err(e) => {
-                        if let Some(NeedsSignIn(need_id)) = e.downcast_ref::<NeedsSignIn>()
-                            && config.server(need_id).is_ok_and(Server::uses_browser)
-                        {
-                            let msg = gw
-                                .connect_link_response(&config, need_id)
-                                .await
-                                .unwrap_or_else(|_| format!("{e:#}"));
-                            (
-                                "needs-auth".to_owned(),
-                                json!({"tool": logged_tool, "ok": false, "needs_auth": true, "message": msg}),
-                            )
-                        } else {
-                            (
-                                "error".to_owned(),
-                                json!({"tool": logged_tool, "ok": false, "error": format!("{e:#}")}),
-                            )
-                        }
-                    }
-                };
-                gw.record_audit(&audit::Entry {
-                    at: audit::now(),
-                    client: client_owned,
-                    tool: logged_tool,
-                    args: arg_keys,
-                    result: outcome,
-                    ms: began.elapsed().as_millis() as u64,
-                });
-                (idx, id, slot_val)
-            });
-        }
-        while let Some(joined) = join_set.join_next().await {
-            if let Ok((idx, id, val)) = joined {
-                slots[idx] = Some(val);
-                touched_ids.push(id);
+        // Phase 2: run all allowed reads concurrently first so any untrusted read taints the session
+        // before writes in the same batch are dispatched.
+        self.run_concurrent_batch(
+            config,
+            allow_reads,
+            client,
+            &secrets,
+            &mut slots,
+            &mut touched_ids,
+        )
+        .await;
+
+        // Phase 3: recheck taint before dispatching allowed writes. If the session is now tainted
+        // (including from a read in Phase 2) or another read is queued in this batch, escalate
+        // writes to require confirmation so a read+write batch can never bypass taint.
+        let batch_has_confirm_read = confirm_queue.iter().any(|(_, c, _)| c.is_read);
+        let escalate_writes = self.is_session_tainted(config, client)
+            || (config.firewall.enabled
+                && config.firewall.taint_confirm_writes
+                && batch_has_confirm_read);
+        if escalate_writes {
+            for (idx, call) in allow_writes.drain(..) {
+                confirm_queue.push((idx, call, Some(firewall::TAINT_CONFIRM_REASON.to_owned())));
             }
+            // Keep original batch order for sequential prompts.
+            confirm_queue.sort_by_key(|(idx, _, _)| *idx);
         }
 
-        // Run Decision::Confirm calls sequentially so approval prompts never collide.
-        for (idx, id, tool, call_args, logged_tool) in confirm_queue {
-            let began = Instant::now();
-            let arg_keys: Vec<String> = call_args.keys().cloned().collect();
-            let args_pretty = serde_json::to_string_pretty(&call_args)?;
-            let answer = ask(policy::question(&logged_tool, &args_pretty), context).await;
-            let refusal = match answer {
-                Answer::Approved => None,
-                Answer::Declined => Some((
-                    "declined",
-                    "The user declined this call. Stop and ask them what they want.",
-                )),
-                Answer::TimedOut => Some((
-                    "no-answer",
-                    "The user didn't respond to the approval prompt, so nothing ran. Tell them.",
-                )),
-                Answer::Unavailable => Some((
-                    "no-answer",
-                    "This needs the user's approval, but there is no screen to ask on, so nothing ran.",
-                )),
-            };
-            let (outcome, val) = if let Some((label, message)) = refusal {
-                (
-                    label.to_owned(),
-                    json!({"tool": logged_tool, "ok": false, "error": message}),
-                )
-            } else {
-                match self
-                    .manager
-                    .call_with_retry(config, &id, &tool.name, call_args, false)
-                    .await
-                {
-                    Ok(mut call_res) => {
-                        if let Ok(server) = config.server(&id) {
-                            self.budget_result(config, server, &mut call_res);
-                        }
-                        touched_ids.push(id.clone());
-                        let failed = call_res.is_error == Some(true);
-                        (
-                            if failed { "error" } else { "ok" }.into(),
-                            batch_result_json(&logged_tool, &call_res),
-                        )
-                    }
-                    Err(e) => {
-                        if let Some(NeedsSignIn(need_id)) = e.downcast_ref::<NeedsSignIn>()
-                            && config.server(need_id).is_ok_and(Server::uses_browser)
-                        {
-                            let msg = self
-                                .connect_link_response(config, need_id)
-                                .await
-                                .unwrap_or_else(|_| format!("{e:#}"));
-                            (
-                                "needs-auth".into(),
-                                json!({"tool": logged_tool, "ok": false, "needs_auth": true, "message": msg}),
-                            )
-                        } else {
-                            (
-                                "error".into(),
-                                json!({"tool": logged_tool, "ok": false, "error": format!("{e:#}")}),
-                            )
-                        }
-                    }
-                }
-            };
-            self.record_audit(&audit::Entry {
-                at: audit::now(),
-                client: client.to_owned(),
-                tool: logged_tool,
-                args: arg_keys,
-                result: outcome,
-                ms: began.elapsed().as_millis() as u64,
-            });
+        // Phase 4: run remaining allowed writes concurrently.
+        self.run_concurrent_batch(
+            config,
+            allow_writes,
+            client,
+            &secrets,
+            &mut slots,
+            &mut touched_ids,
+        )
+        .await;
+
+        // Phase 5: run Decision::Confirm calls sequentially so approval prompts never collide.
+        for (idx, call, mut reason) in confirm_queue {
+            if reason.is_none() && !call.is_read && self.is_session_tainted(config, client) {
+                reason = Some(firewall::TAINT_CONFIRM_REASON.to_owned());
+            }
+            let dispatched = self
+                .confirm_and_dispatch(config, call, reason.as_deref(), client, &secrets, context)
+                .await;
+            let (maybe_id, val) = self.finish_batch_dispatch(client, dispatched);
+            if let Some(id) = maybe_id {
+                touched_ids.push(id);
+            }
             slots[idx] = Some(val);
         }
 
@@ -1848,6 +2024,179 @@ impl Gateway {
             out.content.extend(self.introduce(config, &id));
         }
         Ok(out)
+    }
+
+    async fn run_concurrent_batch(
+        &self,
+        config: &Config,
+        queue: Vec<(usize, PreparedCall)>,
+        client: &str,
+        secrets: &Arc<Vec<String>>,
+        slots: &mut [Option<Value>],
+        touched_ids: &mut Vec<String>,
+    ) {
+        if queue.is_empty() {
+            return;
+        }
+        let mut join_set = JoinSet::new();
+        for (idx, call) in queue {
+            let gw = self.clone();
+            let config = config.clone();
+            let client_owned = client.to_owned();
+            let secrets = secrets.clone();
+            join_set.spawn(async move {
+                let dispatched = gw
+                    .dispatch_prepared(&config, call, true, &client_owned, &secrets)
+                    .await;
+                let (maybe_id, slot_val) = gw.finish_batch_dispatch(&client_owned, dispatched);
+                (idx, maybe_id, slot_val)
+            });
+        }
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((idx, maybe_id, val)) = joined {
+                slots[idx] = Some(val);
+                if let Some(id) = maybe_id {
+                    touched_ids.push(id);
+                }
+            }
+        }
+    }
+
+    fn finish_batch_dispatch(
+        &self,
+        client: &str,
+        dispatched: DispatchOutcome,
+    ) -> (Option<String>, Value) {
+        match dispatched {
+            DispatchOutcome::Result {
+                server_id,
+                logged_tool,
+                arg_keys,
+                began,
+                outcome,
+                result,
+                ..
+            } => {
+                let val = batch_result_json(&logged_tool, &result);
+                self.record_call_audit(client, logged_tool, arg_keys, outcome, began);
+                (Some(server_id), val)
+            }
+            DispatchOutcome::NeedsAuth {
+                logged_tool,
+                arg_keys,
+                began,
+                message,
+            } => {
+                let val =
+                    json!({"tool": logged_tool, "ok": false, "needs_auth": true, "message": message});
+                self.record_call_audit(client, logged_tool, arg_keys, "needs-auth".into(), began);
+                (None, val)
+            }
+            DispatchOutcome::Error {
+                logged_tool,
+                arg_keys,
+                began,
+                outcome,
+                error,
+            } => {
+                let val = json!({"tool": logged_tool, "ok": false, "error": error});
+                self.record_call_audit(client, logged_tool, arg_keys, outcome, began);
+                (None, val)
+            }
+        }
+    }
+}
+
+struct PreparedCall {
+    server_id: String,
+    tool: Tool,
+    args: JsonObject,
+    logged_tool: String,
+    arg_keys: Vec<String>,
+    is_read: bool,
+    began: Instant,
+}
+
+enum PreCallDecision {
+    Allow(PreparedCall),
+    Confirm {
+        call: PreparedCall,
+        reason: Option<String>,
+    },
+    Blocked {
+        logged_tool: String,
+        arg_keys: Vec<String>,
+        began: Instant,
+        outcome: String,
+        needs_auth_message: Option<String>,
+        error: String,
+    },
+}
+
+enum DispatchOutcome {
+    Result {
+        server_id: String,
+        logged_tool: String,
+        arg_keys: Vec<String>,
+        began: Instant,
+        outcome: String,
+        result: Box<CallToolResult>,
+        #[allow(dead_code)]
+        stats: PostCallStats,
+    },
+    NeedsAuth {
+        logged_tool: String,
+        arg_keys: Vec<String>,
+        began: Instant,
+        message: String,
+    },
+    Error {
+        logged_tool: String,
+        arg_keys: Vec<String>,
+        began: Instant,
+        outcome: String,
+        error: String,
+    },
+}
+
+/// Metrics emitted by [`Gateway::post_call_filter`].
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct PostCallStats {
+    #[allow(dead_code)]
+    pub redactions: usize,
+    #[allow(dead_code)]
+    pub framed: bool,
+    #[allow(dead_code)]
+    pub tainted: bool,
+}
+
+fn is_read_only(tool: &Tool) -> bool {
+    policy::automatic(tool) == Decision::Allow
+}
+
+fn confirmation_question(tool_id: &str, args_pretty: &str, reason: Option<&str>) -> String {
+    let base = policy::question(tool_id, args_pretty);
+    match reason {
+        Some(note) => format!("{base}\n\nNote: {note}."),
+        None => base,
+    }
+}
+
+fn refusal_for_answer(answer: Answer) -> Option<(&'static str, &'static str)> {
+    match answer {
+        Answer::Approved => None,
+        Answer::Declined => Some((
+            "declined",
+            "The user declined this call. Stop and ask them what they want.",
+        )),
+        Answer::TimedOut => Some((
+            "no-answer",
+            "The user didn't respond to the approval prompt, so nothing ran. Tell them.",
+        )),
+        Answer::Unavailable => Some((
+            "no-answer",
+            "This needs the user's approval, but there is no screen to ask on, so nothing ran.",
+        )),
     }
 }
 

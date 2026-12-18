@@ -27,7 +27,41 @@ pub struct Config {
     pub use_when: UseWhen,
     /// Extra folders searched first for server commands.
     pub path: Vec<String>,
+    /// Local firewall settings (secret scanning, untrusted framing, taint tracking).
+    #[serde(default)]
+    pub firewall: FirewallConfig,
     pub servers: BTreeMap<String, Server>,
+}
+
+/// Local firewall configuration (`[firewall]` in `config.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FirewallConfig {
+    /// Master switch for the local firewall.
+    pub enabled: bool,
+    /// Block outbound tool arguments containing stored secrets or common token patterns.
+    pub block_secret_egress: bool,
+    /// Redact stored secrets and common token patterns from inbound tool responses.
+    pub redact_secret_ingress: bool,
+    /// Wrap read-tool responses in explicit untrusted-data framing markers.
+    pub frame_untrusted_output: bool,
+    /// Escalate otherwise allowed write tools to require confirmation after reading external data.
+    pub taint_confirm_writes: bool,
+    /// How long a session stays tainted after reading untrusted external data (in seconds).
+    pub taint_ttl_secs: u64,
+}
+
+impl Default for FirewallConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            block_secret_egress: true,
+            redact_secret_ingress: true,
+            frame_untrusted_output: true,
+            taint_confirm_writes: true,
+            taint_ttl_secs: 600,
+        }
+    }
 }
 
 impl Default for Config {
@@ -40,6 +74,7 @@ impl Default for Config {
             confirm: ConfirmMode::Deny,
             use_when: UseWhen::Asked,
             path: Vec::new(),
+            firewall: FirewallConfig::default(),
             servers: BTreeMap::new(),
         }
     }
@@ -534,5 +569,49 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn parses_firewall_config_with_backward_compatible_defaults() {
+        let def = Config::parse("").unwrap();
+        assert_eq!(
+            def.firewall,
+            FirewallConfig {
+                enabled: true,
+                block_secret_egress: true,
+                redact_secret_ingress: true,
+                frame_untrusted_output: true,
+                taint_confirm_writes: true,
+                taint_ttl_secs: 600,
+            }
+        );
+
+        let custom = Config::parse(
+            r#"
+            [firewall]
+            enabled = true
+            block_secret_egress = false
+            redact_secret_ingress = true
+            frame_untrusted_output = false
+            taint_confirm_writes = false
+            taint_ttl_secs = 120
+            "#,
+        )
+        .unwrap();
+        assert!(custom.firewall.enabled);
+        assert!(!custom.firewall.block_secret_egress);
+        assert!(custom.firewall.redact_secret_ingress);
+        assert!(!custom.firewall.frame_untrusted_output);
+        assert!(!custom.firewall.taint_confirm_writes);
+        assert_eq!(custom.firewall.taint_ttl_secs, 120);
+
+        // Partial [firewall] keeps defaults for omitted fields.
+        let partial = Config::parse("[firewall]\ntaint_ttl_secs = 30\n").unwrap();
+        assert!(partial.firewall.enabled);
+        assert!(partial.firewall.block_secret_egress);
+        assert_eq!(partial.firewall.taint_ttl_secs, 30);
+
+        // Unknown field inside [firewall] is rejected.
+        assert!(Config::parse("[firewall]\nunknown = true\n").is_err());
     }
 }

@@ -10,6 +10,7 @@ mod clipboard;
 mod config;
 mod downstream;
 mod editor;
+mod firewall;
 mod gateway;
 mod home;
 mod human;
