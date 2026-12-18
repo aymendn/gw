@@ -12,7 +12,7 @@ use crate::home::GwHome;
 
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Entry {
     pub at: u64,
     pub client: String,
@@ -21,6 +21,16 @@ pub struct Entry {
     /// ok, error, denied, declined, no-answer
     pub result: String,
     pub ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_in: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_out: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_reason: Option<String>,
 }
 
 pub fn now() -> u64 {
@@ -54,4 +64,18 @@ pub fn recent(home: &GwHome, limit: usize) -> Vec<Entry> {
         .filter_map(|l| serde_json::from_str(l).ok())
         .take(limit)
         .collect()
+}
+
+#[test]
+fn mixed_log_versions() {
+    let old = r#"{"at":1,"client":"cli","tool":"a.b","args":[],"result":"ok","ms":2}"#;
+    let new = r#"{"at":2,"client":"cli","tool":"a.b","args":[],"result":"error","ms":3,"bytes_in":100,"bytes_out":20,"truncated":true,"error_kind":"timeout","policy_reason":"arg_rule"}"#;
+    for line in format!("{old}\n{new}").lines() {
+        let entry: Entry = serde_json::from_str(line).unwrap();
+        assert_eq!(entry.truncated, line == new);
+        assert_eq!(
+            serde_json::to_value(entry).unwrap(),
+            serde_json::from_str::<serde_json::Value>(line).unwrap()
+        );
+    }
 }

@@ -1519,6 +1519,7 @@ impl Gateway {
             args: args.keys().cloned().collect(),
             result: String::new(),
             ms: 0,
+            ..Default::default()
         };
         let result = self
             .checked_call(
@@ -1696,6 +1697,7 @@ impl Gateway {
                         args: arg_keys,
                         result: outcome,
                         ms: began.elapsed().as_millis() as u64,
+                        ..Default::default()
                     });
                     slots[idx] = Some(val);
                 }
@@ -1753,6 +1755,7 @@ impl Gateway {
                     args: arg_keys,
                     result: outcome,
                     ms: began.elapsed().as_millis() as u64,
+                    ..Default::default()
                 });
                 (idx, id, slot_val)
             });
@@ -1835,6 +1838,7 @@ impl Gateway {
                 args: arg_keys,
                 result: outcome,
                 ms: began.elapsed().as_millis() as u64,
+                ..Default::default()
             });
             slots[idx] = Some(val);
         }
