@@ -7,7 +7,7 @@
 
 use anyhow::{Result, bail};
 
-use crate::config::{Config, ConfirmMode, Server};
+use crate::config::{ArgPredicate, Config, ConfirmMode, RuleEffect, Server, ToolRule};
 use crate::human::{self, Answer};
 use crate::vault::Vault;
 
@@ -45,7 +45,7 @@ pub fn check(config: &Config, id: &str, server: &Server, vault: &mut Vault) -> R
     }
     let message = summary(config, id, server, before.is_some());
     match human::approve(&message) {
-        Answer::Approved => vault.modify(|data| {
+        Answer::Approved | Answer::ApprovedForSession => vault.modify(|data| {
             data.approved.insert(id.to_owned(), now);
             Ok(())
         }),
@@ -86,6 +86,18 @@ fn summary(config: &Config, id: &str, server: &Server, changed: bool) -> String 
             server.allow.join(", ")
         ));
     }
+    let allow_rules: Vec<String> = server
+        .rules
+        .iter()
+        .filter(|r| r.effect == RuleEffect::Allow)
+        .map(format_rule_summary)
+        .collect();
+    if !allow_rules.is_empty() {
+        out.push_str(&format!(
+            "Runs WITHOUT asking you (when args match): {}\n",
+            allow_rules.join(", ")
+        ));
+    }
     if config.confirm == ConfirmMode::Off {
         out.push_str("\nWARNING: auto-accept is ON: write tools run without asking you.\n");
     }
@@ -93,6 +105,38 @@ fn summary(config: &Config, id: &str, server: &Server, changed: bool) -> String 
         out.push_str(&format!("Programs come from: {}\n", config.path.join(", ")));
     }
     out
+}
+
+fn format_rule_summary(rule: &ToolRule) -> String {
+    if rule.when.is_empty() {
+        return rule.tool.clone();
+    }
+    let conds: Vec<String> = rule
+        .when
+        .iter()
+        .map(|(ptr, pred)| format!("{ptr} {}", format_predicate(pred)))
+        .collect();
+    format!("{} ({})", rule.tool, conds.join(" & "))
+}
+
+fn format_predicate(pred: &ArgPredicate) -> String {
+    let mut parts = Vec::new();
+    if let Some(eq) = &pred.eq {
+        parts.push(format!("={eq}"));
+    }
+    if let Some(list) = &pred.in_list {
+        parts.push(format!("in [{}]", list.join(", ")));
+    }
+    if let Some(prefix) = &pred.prefix {
+        parts.push(format!("prefix={prefix}"));
+    }
+    if let Some(suffix) = &pred.suffix {
+        parts.push(format!("suffix={suffix}"));
+    }
+    if let Some(glob) = &pred.glob {
+        parts.push(format!("glob={glob}"));
+    }
+    parts.join(", ")
 }
 
 #[cfg(test)]
@@ -119,17 +163,21 @@ mod tests {
             "confirm = \"off\"\n[servers.a]\nurl = \"https://a.com\"",
             "path = [\"/tmp\"]\n[servers.a]\nurl = \"https://a.com\"",
             "[servers.a]\nurl = \"https://a.com\"\n[servers.a.agents.claude]\nallow = [\"*\"]",
+            "[servers.a]\nurl = \"https://a.com\"\n[[servers.a.rules]]\ntool = \"send_email\"\neffect = \"allow\"\nwhen = { \"/to\" = { suffix = \"@co.com\" } }",
+            "[servers.a]\nurl = \"https://a.com\"\n[[servers.a.agents.claude.rules]]\ntool = \"send_email\"\neffect = \"allow\"\nwhen = { \"/to\" = { suffix = \"@co.com\" } }",
         ] {
             assert_ne!(print(&parse(risky)), base, "{risky}");
         }
         let c = parse(
-            "confirm = \"off\"\n[servers.a]\nurl = \"https://a.com\"\nbearer = \"secret:k\"\nallow = [\"x\"]",
+            "confirm = \"off\"\n[servers.a]\nurl = \"https://a.com\"\nbearer = \"secret:k\"\nallow = [\"x\"]\n[[servers.a.rules]]\ntool = \"send_email\"\neffect = \"allow\"\nwhen = { \"/to\" = { suffix = \"@co.com\" } }",
         );
         let text = summary(&c, "a", &c.servers["a"], true);
         for part in [
             "https://a.com",
             "secrets: k",
             "WITHOUT asking you: x",
+            "when args match",
+            "send_email (/to suffix=@co.com)",
             "auto-accept is ON",
         ] {
             assert!(text.contains(part), "{part} missing in {text}");

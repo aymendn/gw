@@ -156,6 +156,9 @@ pub struct Server {
     pub allow: Vec<String>,
     pub confirm: Vec<String>,
     pub deny: Vec<String>,
+    /// Argument-scoped rules (`[[servers.<id>.rules]]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<ToolRule>,
     /// Per-agent policy overrides, keyed by client name (e.g. `claude-code`, `cursor`).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agents: BTreeMap<String, AgentPolicy>,
@@ -176,6 +179,55 @@ pub struct AgentPolicy {
     pub allow: Vec<String>,
     pub confirm: Vec<String>,
     pub deny: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<ToolRule>,
+}
+
+/// Effect of an argument-scoped [`ToolRule`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleEffect {
+    Allow,
+    Confirm,
+    Deny,
+}
+
+/// An argument-scoped permission rule for a tool or glob pattern.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolRule {
+    /// Exact tool name or glob pattern (same `*` syntax as `allow`/`confirm`/`deny`).
+    pub tool: String,
+    pub effect: RuleEffect,
+    /// Predicates keyed by JSON pointer (e.g. `"/to"`, `"/repo"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub when: BTreeMap<String, ArgPredicate>,
+}
+
+/// Deterministic predicate evaluated against a JSON argument value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ArgPredicate {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eq: Option<String>,
+    #[serde(rename = "in", skip_serializing_if = "Option::is_none")]
+    pub in_list: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suffix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glob: Option<String>,
+}
+
+impl ArgPredicate {
+    pub fn is_empty(&self) -> bool {
+        self.eq.is_none()
+            && self.in_list.is_none()
+            && self.prefix.is_none()
+            && self.suffix.is_none()
+            && self.glob.is_none()
+    }
 }
 
 /// Extras for browser sign-in to a remote server.
@@ -268,6 +320,23 @@ impl Server {
                 value.starts_with(SECRET_PREFIX),
                 "`files` value for {path:?} must be `secret:<name>`"
             );
+        }
+        for rule in self
+            .rules
+            .iter()
+            .chain(self.agents.values().flat_map(|a| &a.rules))
+        {
+            ensure!(!rule.tool.is_empty(), "`rules` entry must have a non-empty `tool`");
+            for (ptr, pred) in &rule.when {
+                ensure!(
+                    ptr.starts_with('/'),
+                    "rule `when` key {ptr:?} must be a JSON pointer starting with '/'"
+                );
+                ensure!(
+                    !pred.is_empty(),
+                    "rule `when` predicate for {ptr:?} must set at least one condition"
+                );
+            }
         }
         Ok(())
     }
@@ -613,5 +682,67 @@ mod tests {
 
         // Unknown field inside [firewall] is rejected.
         assert!(Config::parse("[firewall]\nunknown = true\n").is_err());
+    }
+
+    #[test]
+    fn parses_argument_scoped_tool_rules() {
+        let c = Config::parse(
+            r#"
+            [servers.gmail]
+            url = "https://gmailmcp.googleapis.com/mcp/v1"
+
+            [[servers.gmail.rules]]
+            tool = "send_gmail_message"
+            effect = "allow"
+            when = { "/to" = { suffix = "@company.com" } }
+
+            [[servers.gmail.rules]]
+            tool = "send_*"
+            effect = "deny"
+            when = { "/to" = { in = ["ceo@company.com", "board@company.com"] } }
+
+            [[servers.gmail.agents.claude.rules]]
+            tool = "send_gmail_message"
+            effect = "confirm"
+            when = { "/subject" = { prefix = "[EXTERNAL]", glob = "*urgent*" } }
+            "#,
+        )
+        .unwrap();
+
+        let gmail = &c.servers["gmail"];
+        assert_eq!(gmail.rules.len(), 2);
+        assert_eq!(gmail.rules[0].tool, "send_gmail_message");
+        assert_eq!(gmail.rules[0].effect, RuleEffect::Allow);
+        assert_eq!(
+            gmail.rules[0].when["/to"].suffix.as_deref(),
+            Some("@company.com")
+        );
+        assert_eq!(gmail.rules[1].effect, RuleEffect::Deny);
+        assert_eq!(
+            gmail.rules[1].when["/to"].in_list.as_deref(),
+            Some(&["ceo@company.com".to_string(), "board@company.com".to_string()][..])
+        );
+
+        let claude = &gmail.agents["claude"];
+        assert_eq!(claude.rules.len(), 1);
+        assert_eq!(claude.rules[0].effect, RuleEffect::Confirm);
+        assert_eq!(
+            claude.rules[0].when["/subject"].prefix.as_deref(),
+            Some("[EXTERNAL]")
+        );
+        assert_eq!(
+            claude.rules[0].when["/subject"].glob.as_deref(),
+            Some("*urgent*")
+        );
+
+        // Invalid rules are rejected.
+        for bad in [
+            "[servers.a]\nurl = \"https://a.com\"\n[[servers.a.rules]]\ntool = \"\"\neffect = \"allow\"",
+            "[servers.a]\nurl = \"https://a.com\"\n[[servers.a.rules]]\ntool = \"x\"\neffect = \"allow\"\nwhen = { \"to\" = { eq = \"a\" } }",
+            "[servers.a]\nurl = \"https://a.com\"\n[[servers.a.rules]]\ntool = \"x\"\neffect = \"allow\"\nwhen = { \"/to\" = {} }",
+            "[servers.a]\nurl = \"https://a.com\"\n[[servers.a.rules]]\ntool = \"x\"\neffect = \"allow\"\nwhen = { \"/to\" = { bogus = \"a\" } }",
+        ] {
+            assert!(Config::parse(bad).is_err(), "should reject: {bad}");
+        }
     }
 }

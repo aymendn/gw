@@ -17,6 +17,7 @@ use age::secrecy::SecretString;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
     Approved,
+    ApprovedForSession,
     Declined,
     TimedOut,
     /// There is no way to reach a person from here.
@@ -77,10 +78,20 @@ static ASKING: Mutex<()> = Mutex::new(());
 
 /// Yes or no. Anything but a clear yes is a no. Blocking.
 pub fn approve(message: &str) -> Answer {
+    approve_impl(message, false)
+}
+
+/// Yes, Allow 15m, or no. Anything but a clear yes is a no. Blocking.
+pub fn approve_with_session(message: &str) -> Answer {
+    approve_impl(message, true)
+}
+
+fn approve_impl(message: &str, allow_session: bool) -> Answer {
     if let Some(answer) = scripted() {
         return match answer.as_str() {
             "no" => Answer::Declined,
             "nobody" => Answer::Unavailable,
+            "15m" | "session" if allow_session => Answer::ApprovedForSession,
             _ => Answer::Approved,
         };
     }
@@ -88,22 +99,37 @@ pub fn approve(message: &str) -> Answer {
     match ui() {
         Ui::Mac => {
             // The text is an argument, never spliced into the script.
-            const SCRIPT: &str = r#"on run argv
+            const SCRIPT_TWO: &str = r#"on run argv
   try
     activate
   end try
   beep
   display dialog (item 1 of argv) with title "gw" buttons {"Deny", "Allow"} default button "Deny" cancel button "Deny" with icon caution giving up after 120
 end run"#;
-            match run("/usr/bin/osascript", &["-e", SCRIPT, message], None) {
+            const SCRIPT_THREE: &str = r#"on run argv
+  try
+    activate
+  end try
+  beep
+  display dialog (item 1 of argv) with title "gw" buttons {"Deny", "Allow 15m", "Allow"} default button "Deny" cancel button "Deny" with icon caution giving up after 120
+end run"#;
+            let script = if allow_session {
+                SCRIPT_THREE
+            } else {
+                SCRIPT_TWO
+            };
+            match run("/usr/bin/osascript", &["-e", script, message], None) {
                 Some((_, out)) if out.contains("gave up:true") => Answer::TimedOut,
+                Some((0, out)) if allow_session && out.contains("button returned:Allow 15m") => {
+                    Answer::ApprovedForSession
+                }
                 Some((0, out)) if out.contains("button returned:Allow") => Answer::Approved,
                 Some(_) => Answer::Declined,
                 None => Answer::TimedOut,
             }
         }
         Ui::Zenity => {
-            let args = [
+            let mut args = vec![
                 "--question",
                 "--title=gw",
                 "--no-markup",
@@ -112,28 +138,70 @@ end run"#;
                 "--default-cancel",
                 "--timeout=120",
                 "--width=480",
-                "--text",
-                message,
             ];
+            if allow_session {
+                args.push("--extra-button=Allow 15m");
+            }
+            args.push("--text");
+            args.push(message);
             match run("zenity", &args, None) {
                 Some((0, _)) => Answer::Approved,
+                Some((1, out)) if allow_session && out.trim() == "Allow 15m" => {
+                    Answer::ApprovedForSession
+                }
                 Some((1, _)) => Answer::Declined,
                 _ => Answer::TimedOut,
             }
         }
-        Ui::Kdialog => match run(
-            "kdialog",
-            &["--title", "gw", "--warningyesno", message],
-            None,
-        ) {
-            Some((0, _)) => Answer::Approved,
-            Some(_) => Answer::Declined,
-            None => Answer::TimedOut,
-        },
-        Ui::Terminal => match ask_terminal(&format!("\n{message}\n\nAllow? Type yes: ")) {
-            Some(line) if line.trim().eq_ignore_ascii_case("yes") => Answer::Approved,
-            _ => Answer::Declined,
-        },
+        Ui::Kdialog => {
+            if allow_session {
+                match run(
+                    "kdialog",
+                    &[
+                        "--title",
+                        "gw",
+                        "--warningyesnocancel",
+                        message,
+                        "--yes-label",
+                        "Allow",
+                        "--no-label",
+                        "Allow 15m",
+                        "--cancel-label",
+                        "Deny",
+                    ],
+                    None,
+                ) {
+                    Some((0, _)) => Answer::Approved,
+                    Some((1, _)) => Answer::ApprovedForSession,
+                    Some(_) => Answer::Declined,
+                    None => Answer::TimedOut,
+                }
+            } else {
+                match run(
+                    "kdialog",
+                    &["--title", "gw", "--warningyesno", message],
+                    None,
+                ) {
+                    Some((0, _)) => Answer::Approved,
+                    Some(_) => Answer::Declined,
+                    None => Answer::TimedOut,
+                }
+            }
+        }
+        Ui::Terminal => {
+            let prompt = if allow_session {
+                format!("\n{message}\n\nAllow? Type yes (or 15m to allow for 15 minutes): ")
+            } else {
+                format!("\n{message}\n\nAllow? Type yes: ")
+            };
+            match ask_terminal(&prompt) {
+                Some(line) if line.trim().eq_ignore_ascii_case("yes") => Answer::Approved,
+                Some(line) if allow_session && line.trim().eq_ignore_ascii_case("15m") => {
+                    Answer::ApprovedForSession
+                }
+                _ => Answer::Declined,
+            }
+        }
         Ui::Nobody => Answer::Unavailable,
     }
 }
