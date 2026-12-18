@@ -29,7 +29,7 @@ use crate::human::{self, Answer};
 use crate::index::Index;
 use crate::policy::{self, Decision};
 use crate::vault::Vault;
-use crate::{accounts, audit, catalog, login, skills, trust};
+use crate::{accounts, audit, catalog, login, response, skills, trust};
 
 const MAX_BATCH_CALLS: usize = 50;
 const SESSION_GRANT_TTL: Duration = Duration::from_secs(900);
@@ -549,15 +549,17 @@ fn tools_with_apps(config: &Config, apps: &str) -> Vec<Tool> {
         ),
         tool(
             "gw_call",
-            "Call a tool (`service.tool`), or run several in parallel with `calls: [{tool, account?, args?}]`. Writes may ask the user to approve; if declined, stop.".into(),
+            "Call a tool (`service.tool`), or run several in parallel with `calls: [{tool, account?, args?, fields?}]`. Writes may ask the user to approve; if declined, stop.".into(),
             json!({"type": "object", "properties": {
                 "tool": text,
                 "account": text,
                 "args": {"type": "object"},
+                "fields": {"type": "array", "items": text},
                 "calls": {"type": "array", "items": {"type": "object", "properties": {
                     "tool": text,
                     "account": text,
-                    "args": {"type": "object"}
+                    "args": {"type": "object"},
+                    "fields": {"type": "array", "items": text}
                 }, "required": ["tool"]}}
             }}),
             false,
@@ -696,6 +698,7 @@ struct BatchItem {
     tool_id: String,
     account: Option<String>,
     args: JsonObject,
+    fields: Vec<String>,
 }
 
 impl Gateway {
@@ -746,18 +749,29 @@ impl Gateway {
                         let account = string(obj, "account").map(str::to_owned);
                         let call_args = parse_args_obj(obj.get("args"))
                             .with_context(|| format!("in `calls[{i}]`"))?;
+                        let fields = parse_string_list(obj.get("fields"));
                         items.push(BatchItem {
                             tool_id,
                             account,
                             args: call_args,
+                            fields,
                         });
                     }
                     return self.call_batch(&config, items, client, context).await;
                 }
                 let call_args = parse_args_obj(args.get("args"))?;
                 let account = string(args, "account");
-                self.call(&config, need("tool")?, account, call_args, client, context)
-                    .await
+                let fields = parse_string_list(args.get("fields"));
+                self.call(
+                    &config,
+                    need("tool")?,
+                    account,
+                    call_args,
+                    fields,
+                    client,
+                    context,
+                )
+                .await
             }
             other => bail!("unknown tool {other}"),
         }
@@ -1022,7 +1036,17 @@ impl Gateway {
             }));
         }
         if let Some(skill) = skills::read(&self.home, name) {
-            return skill;
+            let mut body = skill?;
+            if let Some(found) = skills::all(&self.home).into_iter().find(|s| s.name == name) {
+                let index = Index::load(&self.home);
+                if let Some(warning) = found.warning_note(config, &index, client) {
+                    if !body.is_empty() && !body.ends_with('\n') {
+                        body.push('\n');
+                    }
+                    body.push_str(&format!("\n{warning}"));
+                }
+            }
+            return Ok(body);
         }
         // One that the app itself offers.
         let mut parts = name.splitn(3, '/');
@@ -1576,6 +1600,7 @@ impl Gateway {
         args: Vec<String>,
         result: String,
         began: Instant,
+        meta: AuditMeta,
     ) {
         self.record_audit(&audit::Entry {
             at: audit::now(),
@@ -1584,7 +1609,11 @@ impl Gateway {
             args,
             result,
             ms: began.elapsed().as_millis() as u64,
-            ..Default::default()
+            bytes_in: meta.budget.map(|b| b.bytes_in),
+            bytes_out: meta.budget.map(|b| b.bytes_out),
+            truncated: meta.budget.is_some_and(|b| b.truncated),
+            error_kind: meta.error_kind,
+            policy_reason: meta.policy_reason,
         });
     }
 
@@ -1631,12 +1660,14 @@ impl Gateway {
     /// 2. Tool lookup (`self.find`)
     /// 3. Policy evaluation (`policy::decide_for_client` — Wave 2 hook for argument-scoped policy)
     /// 4. Per-session taint escalation for write tools (`TaintTracker`)
+    #[allow(clippy::too_many_arguments)]
     async fn pre_call_check(
         &self,
         config: &Config,
         tool_id: &str,
         account: Option<&str>,
         args: JsonObject,
+        fields: Vec<String>,
         client: &str,
         secrets: &[String],
     ) -> PreCallDecision {
@@ -1655,6 +1686,8 @@ impl Gateway {
                     outcome: "denied".to_owned(),
                     needs_auth_message: None,
                     error: reason,
+                    error_kind: Some("firewall".to_owned()),
+                    policy_reason: Some("secret_egress".to_owned()),
                 };
             }
         }
@@ -1682,16 +1715,26 @@ impl Gateway {
                         outcome: "needs-auth".to_owned(),
                         needs_auth_message: Some(msg),
                         error: format!("{e:#}"),
+                        error_kind: Some("auth".to_owned()),
+                        policy_reason: None,
                     };
                 }
-                let outcome = if e.is::<Hidden>() { "denied" } else { "error" };
+                let hidden = e.is::<Hidden>();
+                let outcome = if hidden { "denied" } else { "error" };
+                let err_str = format!("{e:#}");
                 return PreCallDecision::Blocked {
                     logged_tool,
                     arg_keys,
                     began,
                     outcome: outcome.to_owned(),
                     needs_auth_message: None,
-                    error: format!("{e:#}"),
+                    error_kind: Some(if hidden {
+                        "policy".to_owned()
+                    } else {
+                        classify_error(&err_str)
+                    }),
+                    policy_reason: hidden.then(|| "read_only_default".to_owned()),
+                    error: err_str,
                 };
             }
         };
@@ -1706,6 +1749,8 @@ impl Gateway {
                     outcome: "error".to_owned(),
                     needs_auth_message: None,
                     error: format!("{e:#}"),
+                    error_kind: Some("invalid_args".to_owned()),
+                    policy_reason: None,
                 };
             }
         };
@@ -1713,6 +1758,7 @@ impl Gateway {
         // 3. Policy evaluation (argument-scoped rules, falling back to tool/client policy).
         let eval = policy::decide_with_args(config.confirm, server, &tool, &args, Some(client));
         let mut decision = eval.decision;
+        let mut policy_reason = eval.reason.map(str::to_owned);
         let is_read = is_read_only(&tool);
         let session_tainted = self.is_session_tainted(config, client);
 
@@ -1725,6 +1771,7 @@ impl Gateway {
                 .unwrap_or_else(|e| e.into_inner());
             if grants.is_valid(&key, Instant::now()) {
                 decision = Decision::Allow;
+                policy_reason = Some("session_grant".to_owned());
             }
         }
 
@@ -1733,16 +1780,19 @@ impl Gateway {
         if !is_read && decision == Decision::Allow && session_tainted {
             decision = Decision::Confirm;
             reason = Some(firewall::TAINT_CONFIRM_REASON.to_owned());
+            policy_reason = Some("taint_escalation".to_owned());
         }
 
         let prepared = PreparedCall {
             server_id,
             tool,
             args,
+            fields,
             logged_tool,
             arg_keys,
             is_read,
             began,
+            policy_reason,
         };
 
         match decision {
@@ -1761,6 +1811,10 @@ impl Gateway {
                     "{} has no tool named {} (use gw_search)",
                     prepared.server_id, prepared.tool.name
                 ),
+                error_kind: Some("policy".to_owned()),
+                policy_reason: prepared
+                    .policy_reason
+                    .or_else(|| Some("read_only_default".to_owned())),
             },
         }
     }
@@ -1768,14 +1822,17 @@ impl Gateway {
     /// Unified post-call pipeline hook shared by single `gw_call` and `call_batch`:
     /// 1. Redact inbound secrets & common token patterns (`firewall::redact_inbound_text`)
     /// 2. Strip invisible & bidi-override characters (`firewall::strip_invisible`)
-    /// 3. Minify JSON and enforce response character budget (`compact_and_budget`)
-    /// 4. Frame untrusted external data for read tools (`firewall::frame_untrusted`)
-    /// 5. Mark session tainted for read tools (`TaintTracker::mark_tainted`)
+    /// 3. Optional JSON field projection (`response::project_json_fields`)
+    /// 4. Minify JSON and enforce response character budget (`compact_and_budget`)
+    /// 5. Frame untrusted external data for read tools (`firewall::frame_untrusted`)
+    /// 6. Mark session tainted for read tools (`TaintTracker::mark_tainted`)
+    #[allow(clippy::too_many_arguments)]
     fn post_call_filter(
         &self,
         config: &Config,
         server: &Server,
         is_read: bool,
+        fields: &[String],
         client: &str,
         secrets: &[String],
         result: &mut CallToolResult,
@@ -1789,6 +1846,7 @@ impl Gateway {
         for block in &mut result.content {
             if let ContentBlock::Text(tc) = block {
                 let mut text = std::mem::take(&mut tc.text);
+                stats.budget.bytes_in += text.len();
                 if fw.enabled && fw.redact_secret_ingress {
                     let (redacted, count) = firewall::redact_inbound_text(&text, secrets);
                     text = redacted;
@@ -1797,7 +1855,14 @@ impl Gateway {
                 if fw.enabled {
                     text = firewall::strip_invisible(&text);
                 }
+                if let Some(projected) = response::project_json_fields(&text, fields) {
+                    text = projected;
+                }
+                let before_budget = text.len();
                 text = compact_and_budget(&self.home, &text, limit);
+                if text.len() < before_budget && before_budget > limit {
+                    stats.budget.truncated = true;
+                }
                 // Strip again after JSON compaction, which decodes JSON `\u200b`/`\u202e` escapes.
                 if fw.enabled {
                     text = firewall::strip_invisible(&text);
@@ -1806,6 +1871,7 @@ impl Gateway {
                     text = firewall::frame_untrusted(&text);
                     stats.framed = true;
                 }
+                stats.budget.bytes_out += text.len();
                 tc.text = text;
             }
         }
@@ -1829,10 +1895,12 @@ impl Gateway {
             server_id,
             tool,
             args,
+            fields,
             logged_tool,
             arg_keys,
             is_read,
             began,
+            policy_reason,
         } = call;
         match self
             .manager
@@ -1841,9 +1909,15 @@ impl Gateway {
         {
             Ok(mut result) => {
                 let stats = match config.server(&server_id) {
-                    Ok(server) => {
-                        self.post_call_filter(config, server, is_read, client, secrets, &mut result)
-                    }
+                    Ok(server) => self.post_call_filter(
+                        config,
+                        server,
+                        is_read,
+                        &fields,
+                        client,
+                        secrets,
+                        &mut result,
+                    ),
                     Err(_) => PostCallStats::default(),
                 };
                 let failed = result.is_error == Some(true);
@@ -1855,6 +1929,7 @@ impl Gateway {
                     outcome: if failed { "error" } else { "ok" }.to_owned(),
                     result: Box::new(result),
                     stats,
+                    policy_reason,
                 }
             }
             Err(e) => {
@@ -1869,12 +1944,15 @@ impl Gateway {
                         message: msg,
                     };
                 }
+                let err_str = format!("{e:#}");
                 DispatchOutcome::Error {
                     logged_tool,
                     arg_keys,
                     began,
                     outcome: "error".to_owned(),
-                    error: format!("{e:#}"),
+                    error_kind: Some(classify_error(&err_str)),
+                    policy_reason,
+                    error: err_str,
                 }
             }
         }
@@ -1884,12 +1962,15 @@ impl Gateway {
     async fn confirm_and_dispatch(
         &self,
         config: &Config,
-        call: PreparedCall,
+        mut call: PreparedCall,
         reason: Option<&str>,
         client: &str,
         secrets: &[String],
         context: &RequestContext<RoleServer>,
     ) -> DispatchOutcome {
+        if reason == Some(firewall::TAINT_CONFIRM_REASON) {
+            call.policy_reason = Some("taint_escalation".to_owned());
+        }
         let args_pretty = match serde_json::to_string_pretty(&call.args) {
             Ok(s) => s,
             Err(e) => {
@@ -1899,6 +1980,8 @@ impl Gateway {
                     began: call.began,
                     outcome: "error".to_owned(),
                     error: format!("{e:#}"),
+                    error_kind: Some("invalid_args".to_owned()),
+                    policy_reason: call.policy_reason,
                 };
             }
         };
@@ -1911,6 +1994,8 @@ impl Gateway {
                 began: call.began,
                 outcome: label.to_owned(),
                 error: message.to_owned(),
+                error_kind: Some("policy".to_owned()),
+                policy_reason: call.policy_reason,
             };
         }
         if answer == Answer::ApprovedForSession && reason != Some(firewall::TAINT_CONFIRM_REASON) {
@@ -1921,23 +2006,26 @@ impl Gateway {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             grants.grant(key, Instant::now());
+            call.policy_reason = Some("session_grant".to_owned());
         }
         self.dispatch_prepared(config, call, false, client, secrets)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn call(
         &self,
         config: &Config,
         tool_id: &str,
         account: Option<&str>,
         args: JsonObject,
+        fields: Vec<String>,
         client: &str,
         context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResult> {
         let secrets = self.load_firewall_secrets(config);
         let dispatched = match self
-            .pre_call_check(config, tool_id, account, args, client, &secrets)
+            .pre_call_check(config, tool_id, account, args, fields, client, &secrets)
             .await
         {
             PreCallDecision::Blocked {
@@ -1947,8 +2035,21 @@ impl Gateway {
                 outcome,
                 needs_auth_message,
                 error,
+                error_kind,
+                policy_reason,
             } => {
-                self.record_call_audit(client, logged_tool, arg_keys, outcome, began);
+                self.record_call_audit(
+                    client,
+                    logged_tool,
+                    arg_keys,
+                    outcome,
+                    began,
+                    AuditMeta {
+                        budget: None,
+                        error_kind,
+                        policy_reason,
+                    },
+                );
                 if let Some(msg) = needs_auth_message {
                     return Ok(text(msg));
                 }
@@ -1979,10 +2080,23 @@ impl Gateway {
                 began,
                 outcome,
                 result,
-                ..
+                stats,
+                policy_reason,
             } => {
                 let mut result = *result;
-                self.record_call_audit(client, logged_tool, arg_keys, outcome, began);
+                let error_kind = (outcome == "error").then(|| "upstream".to_owned());
+                self.record_call_audit(
+                    client,
+                    logged_tool,
+                    arg_keys,
+                    outcome,
+                    began,
+                    AuditMeta {
+                        budget: Some(stats.budget),
+                        error_kind,
+                        policy_reason,
+                    },
+                );
                 result.content.extend(self.introduce(config, &server_id));
                 Ok(result)
             }
@@ -1992,7 +2106,18 @@ impl Gateway {
                 began,
                 message,
             } => {
-                self.record_call_audit(client, logged_tool, arg_keys, "needs-auth".into(), began);
+                self.record_call_audit(
+                    client,
+                    logged_tool,
+                    arg_keys,
+                    "needs-auth".into(),
+                    began,
+                    AuditMeta {
+                        budget: None,
+                        error_kind: Some("auth".to_owned()),
+                        policy_reason: None,
+                    },
+                );
                 Ok(text(message))
             }
             DispatchOutcome::Error {
@@ -2001,8 +2126,21 @@ impl Gateway {
                 began,
                 outcome,
                 error,
+                error_kind,
+                policy_reason,
             } => {
-                self.record_call_audit(client, logged_tool, arg_keys, outcome, began);
+                self.record_call_audit(
+                    client,
+                    logged_tool,
+                    arg_keys,
+                    outcome,
+                    began,
+                    AuditMeta {
+                        budget: None,
+                        error_kind,
+                        policy_reason,
+                    },
+                );
                 bail!("{error}");
             }
         }
@@ -2031,6 +2169,7 @@ impl Gateway {
                     &item.tool_id,
                     item.account.as_deref(),
                     item.args,
+                    item.fields,
                     client,
                     &secrets,
                 )
@@ -2053,6 +2192,8 @@ impl Gateway {
                     outcome,
                     needs_auth_message,
                     error,
+                    error_kind,
+                    policy_reason,
                 } => {
                     let val = match needs_auth_message {
                         Some(msg) => {
@@ -2060,7 +2201,18 @@ impl Gateway {
                         }
                         None => json!({"tool": logged_tool, "ok": false, "error": error}),
                     };
-                    self.record_call_audit(client, logged_tool, arg_keys, outcome, began);
+                    self.record_call_audit(
+                        client,
+                        logged_tool,
+                        arg_keys,
+                        outcome,
+                        began,
+                        AuditMeta {
+                            budget: None,
+                            error_kind,
+                            policy_reason,
+                        },
+                    );
                     slots[idx] = Some(val);
                 }
             }
@@ -2120,15 +2272,50 @@ impl Gateway {
             slots[idx] = Some(val);
         }
 
-        let results: Vec<Value> = slots
+        let mut results: Vec<Value> = slots
             .into_iter()
             .map(|s| s.unwrap_or_else(|| json!({"ok": false, "error": "internal error"})))
             .collect();
+        self.apply_batch_budget(config, &mut results);
         let mut out = text(serde_json::to_string(&json!({ "results": results }))?);
         for id in touched_ids {
             out.content.extend(self.introduce(config, &id));
         }
         Ok(out)
+    }
+
+    fn apply_batch_budget(&self, config: &Config, results: &mut [Value]) {
+        if results.len() <= 1 {
+            return;
+        }
+        let total_budget = config.max_response_chars.saturating_mul(2);
+        if total_budget == 0 {
+            return;
+        }
+        let sizes: Vec<usize> = results
+            .iter()
+            .map(|v| {
+                v.get("result")
+                    .and_then(Value::as_str)
+                    .map_or(0, str::len)
+            })
+            .collect();
+        let sum: usize = sizes.iter().sum();
+        if sum <= total_budget {
+            return;
+        }
+        let min_per_item = (total_budget / results.len()).min(1024);
+        let budgets = response::allocate_batch_budgets(&sizes, total_budget, min_per_item);
+        for (val, budget) in results.iter_mut().zip(budgets) {
+            if let Some(obj) = val.as_object_mut()
+                && let Some(Value::String(text)) = obj.get("result")
+                && text.len() > budget
+                && budget > 0
+            {
+                let trimmed = compact_and_budget(&self.home, text, budget);
+                obj.insert("result".to_owned(), Value::String(trimmed));
+            }
+        }
     }
 
     async fn run_concurrent_batch(
@@ -2180,10 +2367,23 @@ impl Gateway {
                 began,
                 outcome,
                 result,
-                ..
+                stats,
+                policy_reason,
             } => {
                 let val = batch_result_json(&logged_tool, &result);
-                self.record_call_audit(client, logged_tool, arg_keys, outcome, began);
+                let error_kind = (outcome == "error").then(|| "upstream".to_owned());
+                self.record_call_audit(
+                    client,
+                    logged_tool,
+                    arg_keys,
+                    outcome,
+                    began,
+                    AuditMeta {
+                        budget: Some(stats.budget),
+                        error_kind,
+                        policy_reason,
+                    },
+                );
                 (Some(server_id), val)
             }
             DispatchOutcome::NeedsAuth {
@@ -2194,7 +2394,18 @@ impl Gateway {
             } => {
                 let val =
                     json!({"tool": logged_tool, "ok": false, "needs_auth": true, "message": message});
-                self.record_call_audit(client, logged_tool, arg_keys, "needs-auth".into(), began);
+                self.record_call_audit(
+                    client,
+                    logged_tool,
+                    arg_keys,
+                    "needs-auth".into(),
+                    began,
+                    AuditMeta {
+                        budget: None,
+                        error_kind: Some("auth".to_owned()),
+                        policy_reason: None,
+                    },
+                );
                 (None, val)
             }
             DispatchOutcome::Error {
@@ -2203,12 +2414,58 @@ impl Gateway {
                 began,
                 outcome,
                 error,
+                error_kind,
+                policy_reason,
             } => {
                 let val = json!({"tool": logged_tool, "ok": false, "error": error});
-                self.record_call_audit(client, logged_tool, arg_keys, outcome, began);
+                self.record_call_audit(
+                    client,
+                    logged_tool,
+                    arg_keys,
+                    outcome,
+                    began,
+                    AuditMeta {
+                        budget: None,
+                        error_kind,
+                        policy_reason,
+                    },
+                );
                 (None, val)
             }
         }
+    }
+}
+
+#[derive(Default)]
+struct AuditMeta {
+    budget: Option<response::BudgetStats>,
+    error_kind: Option<String>,
+    policy_reason: Option<String>,
+}
+
+fn parse_string_list(val: Option<&Value>) -> Vec<String> {
+    val.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn classify_error(err: &str) -> String {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("timed out") || lower.contains("timeout") {
+        "timeout".to_owned()
+    } else if lower.contains("sign in") || lower.contains("auth") || lower.contains("token") {
+        "auth".to_owned()
+    } else if lower.contains("must look like") || lower.contains("must be") {
+        "invalid_args".to_owned()
+    } else {
+        "upstream".to_owned()
     }
 }
 
@@ -2216,10 +2473,12 @@ struct PreparedCall {
     server_id: String,
     tool: Tool,
     args: JsonObject,
+    fields: Vec<String>,
     logged_tool: String,
     arg_keys: Vec<String>,
     is_read: bool,
     began: Instant,
+    policy_reason: Option<String>,
 }
 
 enum PreCallDecision {
@@ -2235,6 +2494,8 @@ enum PreCallDecision {
         outcome: String,
         needs_auth_message: Option<String>,
         error: String,
+        error_kind: Option<String>,
+        policy_reason: Option<String>,
     },
 }
 
@@ -2246,8 +2507,8 @@ enum DispatchOutcome {
         began: Instant,
         outcome: String,
         result: Box<CallToolResult>,
-        #[allow(dead_code)]
         stats: PostCallStats,
+        policy_reason: Option<String>,
     },
     NeedsAuth {
         logged_tool: String,
@@ -2261,6 +2522,8 @@ enum DispatchOutcome {
         began: Instant,
         outcome: String,
         error: String,
+        error_kind: Option<String>,
+        policy_reason: Option<String>,
     },
 }
 
@@ -2273,6 +2536,7 @@ pub(crate) struct PostCallStats {
     pub framed: bool,
     #[allow(dead_code)]
     pub tainted: bool,
+    pub budget: response::BudgetStats,
 }
 
 fn is_read_only(tool: &Tool) -> bool {
@@ -2600,7 +2864,15 @@ url = "https://a.example/mcp"
 
         // Without grant -> Confirm.
         let dec = gw
-            .pre_call_check(&cfg, "gmail.send_email", None, args.clone(), "claude", &[])
+            .pre_call_check(
+                &cfg,
+                "gmail.send_email",
+                None,
+                args.clone(),
+                vec![],
+                "claude",
+                &[],
+            )
             .await;
         assert!(matches!(dec, PreCallDecision::Confirm { .. }));
 
@@ -2611,7 +2883,15 @@ url = "https://a.example/mcp"
             .unwrap()
             .grant(key, Instant::now());
         let dec = gw
-            .pre_call_check(&cfg, "gmail.send_email", None, args.clone(), "claude", &[])
+            .pre_call_check(
+                &cfg,
+                "gmail.send_email",
+                None,
+                args.clone(),
+                vec![],
+                "claude",
+                &[],
+            )
             .await;
         assert!(matches!(dec, PreCallDecision::Allow(_)));
 
@@ -2621,14 +2901,22 @@ url = "https://a.example/mcp"
             unreachable!()
         };
         let dec = gw
-            .pre_call_check(&cfg, "gmail.send_email", None, other_args, "claude", &[])
+            .pre_call_check(
+                &cfg,
+                "gmail.send_email",
+                None,
+                other_args,
+                vec![],
+                "claude",
+                &[],
+            )
             .await;
         assert!(matches!(dec, PreCallDecision::Confirm { .. }));
 
         // CRITICAL SAFETY INVARIANT: once session is tainted, grant NEVER bypasses confirmation.
         gw.taint.mark_tainted("claude");
         let dec = gw
-            .pre_call_check(&cfg, "gmail.send_email", None, args, "claude", &[])
+            .pre_call_check(&cfg, "gmail.send_email", None, args, vec![], "claude", &[])
             .await;
         assert!(matches!(dec, PreCallDecision::Confirm { .. }));
     }
@@ -2669,7 +2957,15 @@ when = { "/to" = { eq = "ceo@company.com" } }
             unreachable!()
         };
         let dec = gw
-            .pre_call_check(&cfg, "gmail.send_email", None, internal, "claude", &[])
+            .pre_call_check(
+                &cfg,
+                "gmail.send_email",
+                None,
+                internal,
+                vec![],
+                "claude",
+                &[],
+            )
             .await;
         assert!(matches!(dec, PreCallDecision::Allow(_)));
 
@@ -2677,7 +2973,15 @@ when = { "/to" = { eq = "ceo@company.com" } }
             unreachable!()
         };
         let dec = gw
-            .pre_call_check(&cfg, "gmail.send_email", None, external, "claude", &[])
+            .pre_call_check(
+                &cfg,
+                "gmail.send_email",
+                None,
+                external,
+                vec![],
+                "claude",
+                &[],
+            )
             .await;
         assert!(matches!(dec, PreCallDecision::Confirm { .. }));
 
@@ -2685,11 +2989,23 @@ when = { "/to" = { eq = "ceo@company.com" } }
             unreachable!()
         };
         let dec = gw
-            .pre_call_check(&cfg, "gmail.send_email", None, denied, "claude", &[])
+            .pre_call_check(
+                &cfg,
+                "gmail.send_email",
+                None,
+                denied,
+                vec![],
+                "claude",
+                &[],
+            )
             .await;
         assert!(matches!(
             dec,
-            PreCallDecision::Blocked { outcome, .. } if outcome == "denied"
+            PreCallDecision::Blocked {
+                outcome,
+                policy_reason,
+                ..
+            } if outcome == "denied" && policy_reason.as_deref() == Some("arg_rule")
         ));
     }
 }
