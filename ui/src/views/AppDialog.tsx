@@ -1,4 +1,8 @@
-import { useState } from "react";
+import { DropdownMenu as Menu } from "radix-ui";
+import { Dialog, ConfirmDialog } from "@/components/ui/dialog";
+import { Select } from "@/components/ui/select";
+import AddDialog from "./AddDialog";
+import { useRef, useState } from "react";
 import { Ellipsis, ChevronRight, Download, Plus, RotateCw, Square, Trash2, Wrench } from "lucide-react";
 import {
   fixOf,
@@ -38,7 +42,9 @@ const RULE_ON = {
 const tabs = ["Overview", "Tools & Playground", "Skills & Notes", "Auth & Policy"];
 export default function AppDialog({ id, state }: { id: string; state?: State }) {
   const [tab, setTab] = useState(0);
-  const [menu, toggle] = useState(false);
+  const menuTrigger = useRef<HTMLButtonElement>(null);
+  const [remove, setRemove] = useState(false);
+  const [adding, setAdding] = useState(false);
   const run = useRun();
   const app = state?.apps.find((a) => a.id === id);
   const { data: detail, reload, error } = useApi<AppDetail>("/app?name=" + encodeURIComponent(id));
@@ -49,44 +55,40 @@ export default function AppDialog({ id, state }: { id: string; state?: State }) 
   const fix = fixOf(app.problem);
   return (
     <div className="space-y-6">
-      <button className="line text-default-500 hover:text-foreground md:absolute md:top-14 md:left-8" onClick={() => go("apps")}>
+      <button className="line text-default-500 hover:text-foreground md:absolute md:top-6 md:left-8" onClick={() => go("apps")}>
         Apps <ChevronRight className="size-4" /> <span className="text-foreground">{app.title || app.app}</span>
       </button>
-      <div className="line flex-wrap [&>span:first-child]:size-16 [&>span:first-child]:rounded-2xl">
+      <div className="line flex-wrap max-sm:gap-y-4 [&>span:first-child]:size-16 [&>span:first-child]:rounded-2xl">
         <AppIcon name={app.app} url={app.icon_url} />
-        <div className="min-w-40 flex-1">
+        <div className="min-w-40 flex-1 max-sm:basis-[70%]">
           <h2 className="truncate text-xl font-medium">{app.title || app.app}</h2>
           <p className="muted">{app.about || app.app}</p>
         </div>
         {app.community && <Badge tone="warning">Community</Badge>}
         <Status rows={[app]} />
         <Reconnect app={app} />
-        <div className="relative">
-          <Button
-            variant="light"
-            size="icon"
-            aria-label="Account actions"
-            aria-expanded={menu}
-            onClick={() => toggle(!menu)}
-          >
-            <Ellipsis />
-          </Button>
-          {menu && (
-            <div className="panel absolute right-0 z-10 p-2">
-              <Button
-                variant="danger"
-                onClick={async () => {
-                  toggle(false);
-                  if (window.confirm("Remove " + id + " and its sign-in?") && (await run(["remove", id])).ok)
-                    go("apps", true);
-                }}
-              >
-                <Trash2 />
-                Remove account
-              </Button>
-            </div>
-          )}
-        </div>
+        <Menu.Root>
+          <Menu.Trigger asChild>
+            <Button ref={menuTrigger} variant="light" size="icon" aria-label="Account actions" className="data-[state=open]:bg-default-200"><Ellipsis /></Button>
+          </Menu.Trigger>
+          <Menu.Portal>
+            <Menu.Content align="end" sideOffset={5} collisionPadding={10} className="popup min-w-48">
+              <Menu.Label className="max-w-60 truncate px-3 py-2 text-xs text-default-500">{app.identity || app.alias || id}</Menu.Label>
+              <Menu.Item className="menu-item" onSelect={() => setAdding(true)}><Plus className="size-4" />Add account</Menu.Item>
+              <Menu.Separator className="my-1 border-t border-divider" />
+              <Menu.Item className="menu-item text-danger-ink data-highlighted:bg-danger/10" onSelect={() => setRemove(true)}>
+                <Trash2 className="size-4" />Remove account
+              </Menu.Item>
+            </Menu.Content>
+          </Menu.Portal>
+        </Menu.Root>
+        <ConfirmDialog open={remove} returnFocus={menuTrigger.current} onClose={() => setRemove(false)} title="Remove account?" action="Remove account"
+          onConfirm={async () => { if ((await run(["remove", id])).ok) go("apps", true); }}>
+          Remove {app.identity || app.alias || id} and its saved sign-in from gw? Agents will lose access to this account.
+        </ConfirmDialog>
+        <Dialog returnFocus={menuTrigger.current} open={adding} onClose={() => setAdding(false)} title="Add another account">
+          <AddDialog preset={app.app} onClose={() => setAdding(false)} />
+        </Dialog>
       </div>
       {(app.problem || app.auth_warning) && (
         <div className="notice">
@@ -99,27 +101,26 @@ export default function AppDialog({ id, state }: { id: string; state?: State }) 
           )}
         </div>
       )}
-      <div className="segments max-w-full overflow-x-auto">
+      <div className="segments sticky top-0 z-10 w-full bg-background py-2 max-sm:justify-between">
         {tabs.map((t, i) => (
           <button
             key={t}
             aria-pressed={tab === i}
             onClick={() => {
-              toggle(false);
               setTab(i);
+              window.scrollTo(0, 0);
             }}
           >
-            {t}
+            <span className="max-sm:hidden">{t}</span>
+            <span className="sm:hidden">{["Overview", "Tools", "Skills", "Policy"][i]}</span>
           </button>
         ))}
       </div>
       {tab !== 0 && siblings.length > 1 && (
         <label className="line text-default-500">
           Account
-          <select className="min-w-0 rounded-[10px] border border-divider bg-content1 px-3 py-2 text-foreground"
-            value={id} onChange={e => { toggle(false); go("apps/" + e.target.value, true); }}>
-            {siblings.map(s => <option key={s.id} value={s.id}>{s.identity || s.alias || s.id}</option>)}
-          </select>
+          <Select label="Account" value={id} onChange={value => go("apps/" + value, true)}
+            options={siblings.map(s => [s.id, s.identity || s.alias || s.id])} />
         </label>
       )}
       {error && <p role="alert">{error.message}</p>}
@@ -131,8 +132,8 @@ export default function AppDialog({ id, state }: { id: string; state?: State }) 
               <div className="border-t border-divider">
                 {siblings.map((s, i) => (
                   <button key={s.id} aria-pressed={s.id === id}
-                    onClick={() => { toggle(false); go("apps/" + s.id, true); }}
-                    className="flex min-h-16 w-full items-center gap-3 border-b border-divider py-3 text-left hover:bg-default-100">
+                    onClick={() => { go("apps/" + s.id, true); }}
+                    className="flex min-h-16 w-full items-center gap-3 border-b border-divider py-3 text-left hover:bg-default-100/60">
                     <span className={cn("grid size-9 shrink-0 place-items-center rounded-full text-lg text-white", i % 2 ? "bg-orange-700" : "bg-orange-600")}>
                       {(s.identity || s.alias || s.id)[0]}
                     </span>
@@ -143,7 +144,7 @@ export default function AppDialog({ id, state }: { id: string; state?: State }) 
                     {s.id === id ? <span className="text-xs text-default-500">Selected</span> : <ChevronRight className="size-4 text-default-400" />}
                   </button>
                 ))}
-                <button className="line min-h-16 w-full hover:bg-default-100" onClick={() => go("apps/add/" + app.app)}>
+                <button className="line min-h-16 w-full hover:bg-default-100" onClick={() => setAdding(true)}>
                   <span className="grid size-9 place-items-center rounded-full bg-default-100"><Plus className="size-4" /></span>
                   Connect another account
                 </button>
@@ -152,7 +153,7 @@ export default function AppDialog({ id, state }: { id: string; state?: State }) 
             <Section title="About">
               <dl>
                 {Object.entries({Category: app.category, Authentication: app.auth_kind === "oauth" ? "OAuth" : app.auth_kind, Tools: app.tools ?? "Not indexed", Skills: app.skills}).map(([label, value]) => (
-                  <div key={label} className="grid grid-cols-[minmax(125px,26%)_1fr] border-t border-divider py-5">
+                  <div key={label} className="grid grid-cols-[minmax(125px,26%)_minmax(0,1fr)] break-words border-t border-divider py-5">
                     <dt className="text-default-500">{label}</dt><dd>{value || (value === 0 ? 0 : "—")}</dd>
                   </div>
                 ))}
@@ -169,7 +170,7 @@ export default function AppDialog({ id, state }: { id: string; state?: State }) 
 
             {detail && detail.calls.length > 0 && (
               <Section title="Recent calls" count={detail.calls.length}>
-                <div className="overflow-hidden rounded-xl bg-default-50 dark:bg-default-100/60">
+                <div className="border-y border-divider">
                   {detail.calls.slice(0, 5).map((e, i) => (
                     <CallRow key={`${e.at}-${i}`} e={e} app={false} />
                   ))}
@@ -177,7 +178,7 @@ export default function AppDialog({ id, state }: { id: string; state?: State }) 
               </Section>
             )}
 
-            <div className="line">
+            <div className="line flex-wrap">
               <Button variant="bordered" onClick={() => run(["index", id])}>
                 <RotateCw />
                 Refresh tools
@@ -199,8 +200,8 @@ export default function AppDialog({ id, state }: { id: string; state?: State }) 
         )}
         {tab === 2 && (
           <>
-            <Section title="skills" count={own ? own.skills.length + own.offered.length + 1 : undefined}>
-              <div className="overflow-hidden rounded-xl bg-default-50 dark:bg-default-100/60">
+            <Section title="Skills" count={own ? own.skills.length + own.offered.length + 1 : undefined}>
+              <div className="border-y border-divider">
                 {!skills && <Skeleton rows={2} h="h-9" />}
                 {skills && (
                   <Link
@@ -230,7 +231,7 @@ export default function AppDialog({ id, state }: { id: string; state?: State }) 
                     onClick={() => run(["skills", "add", m])}
                     className="flex h-9 w-full items-center gap-3 border-b border-divider px-3 text-left last:border-b-0 hover:bg-default-100"
                   >
-                    <span className="w-44 shrink-0 truncate font-mono text-[12px] text-default-400">
+                    <span className="w-1/3 sm:w-44 shrink-0 truncate font-mono text-[12px] text-default-400">
                       {m.split("/").pop()}
                     </span>
                     <span className="flex-1 truncate text-[12px] text-default-400">
@@ -277,7 +278,7 @@ function Section({
 }) {
   return (
     <section>
-      <div className="mb-1.5 flex h-6 items-center gap-2 font-medium text-base">
+      <div className="mb-3 flex min-h-6 items-center gap-2 font-medium text-[16px]">
         {title}
         {count !== undefined && <span className="text-default-400">{count}</span>}
         <div className="ml-auto flex items-center gap-1">{right}</div>
@@ -303,9 +304,9 @@ function Link({
   return (
     <button
       onClick={() => go(to)}
-      className="group flex h-9 w-full items-center gap-3 border-b border-divider px-3 text-left last:border-b-0 hover:bg-default-100"
+      className="group flex min-h-14 w-full items-center gap-3 border-b border-divider py-2 text-left last:border-b-0 hover:bg-default-100"
     >
-      <span className="w-44 shrink-0 truncate font-mono text-[12px]">{name}</span>
+      <span className="w-1/3 sm:w-44 shrink-0 truncate font-mono text-[12px]">{name}</span>
       <span className={cn("min-w-0 flex-1 truncate text-[12px] text-default-500", dim && "text-default-400")}>
         {about}
       </span>
@@ -336,6 +337,18 @@ function Tools({
   const [pending, setPending] = useState<Record<string, Rule>>({});
   const [error, setError] = useState("");
   const [applying, setApplying] = useState(false);
+  const [confirmFull, setConfirmFull] = useState(false);
+  async function applyPreset(preset: "read" | "ask" | "full") {
+    setApplying(true);
+    setError("");
+    try {
+      for (const tool of tools ?? []) {
+        const rule: Rule = preset === "full" || !tool.write ? "free" : preset === "read" ? "blocked" : "asks";
+        await patch("/tool", { id, tool: tool.name, rule });
+      }
+    } catch (e) { setError((e as Error).message); }
+    finally { await reload(); setApplying(false); }
+  }
   const list = (tools ?? []).map((t) => (pending[t.name] ? { ...t, rule: pending[t.name] } : t));
   const matching = list.filter(
     (t) =>
@@ -360,6 +373,9 @@ function Tools({
   return (
     <div className="space-y-3">
       <section className="space-y-2 border-b border-divider pb-4">
+        <ConfirmDialog open={confirmFull} onClose={() => setConfirmFull(false)} title="Allow full access?" action="Allow full access" onConfirm={() => applyPreset("full")}>
+          All discovered tools for {id} will run without asking, including tools that change or delete data.
+        </ConfirmDialog>
         <h3 className="font-medium">Tool access</h3>
         <p className="muted">Apply a starting point to every discovered tool, then adjust individual tools below. Write access is based on the server’s tool classification.</p>
         <div className="flex flex-wrap gap-2">
@@ -368,18 +384,7 @@ function Tools({
             ["Ask for writes", "Allow reads; ask before writes", "ask"],
             ["Full access", "Allow all tools", "full"],
           ] as const).map(([label, description, preset]) => (
-            <Button key={preset} variant="bordered" disabled={!tools?.length || applying} title={description} onClick={async () => {
-              if (preset === "full" && !window.confirm("Allow every discovered tool to run without asking?")) return;
-              setApplying(true);
-              setError("");
-              try {
-                for (const tool of tools ?? []) {
-                  const rule: Rule = preset === "full" || !tool.write ? "free" : preset === "read" ? "blocked" : "asks";
-                  await patch("/tool", { id, tool: tool.name, rule });
-                }
-              } catch (e) { setError((e as Error).message); }
-              finally { await reload(); setApplying(false); }
-            }}>{label}</Button>
+            <Button key={preset} variant="bordered" disabled={!tools?.length || applying} title={description} onClick={() => preset === "full" ? setConfirmFull(true) : applyPreset(preset)}>{label}</Button>
           ))}
           <span className="self-center text-xs text-default-500">Custom: choose per tool below</span>
         </div>
@@ -394,7 +399,7 @@ function Tools({
         ))}
       </div>
       {!!tools?.length && !matching.length && <p className="muted">No matching tools.</p>}
-      <div className="overflow-hidden rounded-xl bg-default-50 dark:bg-default-100/60">
+      <div className="border-y border-divider">
         {!tools && <Skeleton rows={3} h="h-9" />}
         {tools?.length === 0 && (
           <div className="px-3 py-4 text-center text-[12px] text-default-500">
@@ -405,15 +410,15 @@ function Tools({
         )}
         {shown.map((t) => (
           <div key={t.name} className="border-b border-divider last:border-b-0">
-            <div className="line flex-wrap p-3">
-              <div className="min-w-40 flex-1">
+            <div className="line flex-wrap py-4">
+              <div className="min-w-40 flex-1 max-sm:basis-full">
                 <div className="line">
                   <span className="truncate font-mono text-sm" title={t.name}>
                     {t.name}
                   </span>
                   {t.write && <Badge>Write</Badge>}
                 </div>
-                <p className="muted truncate" title={t.about}>
+                <p className="muted sm:truncate" title={t.about}>
                   {t.about}
                 </p>
               </div>
@@ -475,7 +480,7 @@ function RuleSwitch({ tool, onChange }: { tool: Tool; onChange: (r: Rule) => voi
     <div
       role="radiogroup"
       aria-label={`${tool.name} may`}
-      className="flex shrink-0 items-center rounded-full bg-default-100 p-0.5 dark:bg-default-200/50"
+      className="choice"
     >
       {(["free", "asks", "blocked"] as const).map((r) => {
         const on = tool.rule === r;
@@ -495,7 +500,7 @@ function RuleSwitch({ tool, onChange }: { tool: Tool; onChange: (r: Rule) => voi
             title={`${RULES[r]} · ${why}`}
             onClick={() => !on && onChange(r)}
             className={cn(
-              "relative h-5 w-[54px] rounded-full font-mono text-[11px] leading-none transition-colors duration-150",
+              "relative w-[54px] justify-center",
               on ? RULE_ON[r] : "text-default-400 hover:text-foreground",
             )}
           >
@@ -617,7 +622,7 @@ function Toggle({
         <div className="text-[12.5px] font-medium">{label}</div>
         <p className="mt-0.5 text-[12px] text-default-500">{hint}</p>
       </div>
-      <Switch on={on} onChange={onChange} disabled={disabled} />
+      <Switch label={label} on={on} onChange={onChange} disabled={disabled} />
     </div>
   );
 }

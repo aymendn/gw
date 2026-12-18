@@ -1,3 +1,4 @@
+import { Select } from "@/components/ui/select";
 import { useState } from "react";
 import { post, type Tool } from "@/api";
 import { Input } from "@/components/ui/input";
@@ -37,7 +38,7 @@ export default function Playground({ id, tool }: { id: string; tool: Tool }) {
     );
   return (
     <form
-      className="space-y-3 bg-content1 p-4"
+      className="mb-4 space-y-3 rounded-xl border border-divider bg-content1 p-4"
       onSubmit={async (e) => {
         e.preventDefault();
         fail("");
@@ -74,7 +75,7 @@ export default function Playground({ id, tool }: { id: string; tool: Tool }) {
       {raw ? (
         <textarea
           aria-label="JSON arguments"
-          className="min-h-28 w-full rounded-xl bg-default-100 p-3 font-mono text-sm"
+          className="field min-h-28 w-full p-3 font-mono text-sm"
           value={json}
           onChange={(e) => edit(e.target.value)}
         />
@@ -88,17 +89,8 @@ export default function Playground({ id, tool }: { id: string; tool: Tool }) {
               {k}
               {must ? " *" : ""}
               {options ? (
-                <select
-                  className="block w-full"
-                  required={must}
-                  value={values[k] ?? ""}
-                  onChange={(e) => change(e.target.value)}
-                >
-                  <option value="">Choose…</option>
-                  {options.map((v) => (
-                    <option key={String(v)}>{String(v)}</option>
-                  ))}
-                </select>
+                <Select label={k} className="mt-1 w-full" required={must} value={values[k] ?? ""} onChange={change}
+                  options={[["", "Choose…"], ...options.map((v): [string, string] => [String(v), String(v)])]} />
               ) : (
                 <Input
                   required={must}

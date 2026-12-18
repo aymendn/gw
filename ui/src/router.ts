@@ -26,7 +26,7 @@ export function go(path: string, replace = false) {
   else history.pushState(null, "", url);
   current = path.split("/").filter(Boolean);
   key = path;
-  scrollTo(0, 0);
+  if (!path.startsWith("apps/add") && !replace) scrollTo(0, 0);
   emit();
 }
 

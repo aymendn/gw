@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Plus, Search } from "lucide-react";
 import AppIcon from "@/components/AppIcon";
 import { Badge } from "@/components/ui/badge";
@@ -6,7 +6,7 @@ import { Categories, Snippet, SetupSteps } from "./Shared";
 import { ImportServer } from "./Agents";
 import { post, refreshAll, type DuplicateMcp, useApi, type CatalogApp } from "@/api";
 import { useRun } from "@/run";
-import { go } from "@/router";
+
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -24,7 +24,7 @@ function nameFromUrl(url: string): string {
   }
 }
 
-export default function AddDialog({ preset }: { preset: string | null }) {
+export default function AddDialog({ preset, onClose }: { preset: string | null; onClose: () => void }) {
   const run = useRun();
   const { data: catalog } = useApi<CatalogApp[]>("/catalog");
   const [q, setQ] = useState("");
@@ -58,20 +58,40 @@ export default function AddDialog({ preset }: { preset: string | null }) {
 
   const start = (args: string[]) => {
     run(args);
-    go("apps");
+    onClose();
   };
   const [review, setReview] = useState<CatalogApp | null>(null);
+  const results = useRef<HTMLDivElement>(null);
+  const scrollPosition = useRef(0);
   const pick = (a: CatalogApp) => {
+    scrollPosition.current = results.current?.scrollTop ?? 0;
     if (a.added) setAnother(a.name);
     else if (a.setup.length) setReview(a);
     else start(["add", a.name]);
   };
 
+  const step = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (results.current) results.current.scrollTop = scrollPosition.current;
+    step.current?.querySelector<HTMLElement>("[data-initial-focus]")?.focus({ preventScroll: true });
+  }, [review, another]);
+  const keyboard = useRef(false);
+  useLayoutEffect(() => {
+    scrollPosition.current = 0;
+    if (results.current) results.current.scrollTop = 0;
+  }, [q, category]);
+  useLayoutEffect(() => {
+    if (keyboard.current) {
+      results.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
+      keyboard.current = false;
+    }
+  }, [sel, review, another]);
+
   if (review) {
     return (
-      <div className="space-y-5 p-6">
+      <div ref={step} className="space-y-5 p-6">
         <div className="line pr-8">
-          <Button variant="light" size="icon" onClick={() => setReview(null)} aria-label="Back">
+          <Button variant="light" data-initial-focus size="icon" onClick={() => setReview(null)} aria-label="Back">
             <ArrowLeft />
           </Button>
           <h2>Set up {review.title}</h2>
@@ -88,26 +108,27 @@ export default function AddDialog({ preset }: { preset: string | null }) {
     return (
       <form
         key="account"
-        className="animate-view"
+        className="animate-fade"
         onSubmit={(e) => {
           e.preventDefault();
           if (name) start(["add", another, "--account", name]);
         }}
       >
-        <div className="flex items-center gap-2 px-5 pt-4 pr-14">
+        <div className="flex items-center gap-3 px-6 pt-6 pr-14">
           {!preset && (
             <Button type="button" variant="light" size="icon" onClick={() => setAnother(null)} aria-label="back">
               <ArrowLeft />
             </Button>
           )}
           <AppIcon name={another} />
-          <span className="text-[14px] font-semibold">Another {app?.title ?? another} account</span>
+          <span className="text-[16px] font-medium">Another {app?.title ?? another} account</span>
         </div>
-        <div className="px-6 pt-4 pb-5">
+        <div ref={step} className="px-6 pt-4 pb-5">
           {app?.community && <div className="mb-4 space-y-3"><SetupSteps setup={app} /></div>}
-          <div className="mb-1.5 text-[12.5px] font-medium">Name it</div>
+          <div className="mb-1.5 text-[13px] font-medium">Account name</div>
           <Input
-            autoFocus
+            data-initial-focus
+            aria-label="Account name"
             value={label}
             onChange={(e) => setLabel(e.target.value.replace(/[^\w-]/g, ""))}
             placeholder="work"
@@ -123,7 +144,7 @@ export default function AddDialog({ preset }: { preset: string | null }) {
           </p>
         </div>
         <div className="flex justify-end gap-2 border-t border-divider px-6 py-3.5">
-          <Button type="button" variant="light" size="md" onClick={() => (preset ? go("apps") : setAnother(null))}>
+          <Button type="button" variant="light" size="md" onClick={() => (preset ? onClose() : setAnother(null))}>
             Cancel
           </Button>
           <Button type="submit" variant="solid" size="md" disabled={!name}>
@@ -135,12 +156,18 @@ export default function AddDialog({ preset }: { preset: string | null }) {
   }
 
   return (
-    <div key="search" className="animate-view">
-      <div className="flex items-center gap-2.5 border-b border-divider px-5 pr-14">
+    <div ref={step} key="search" className="flex h-[min(600px,calc(100dvh-2rem))] flex-col">
+      <h2 className="shrink-0 px-5 pt-5 pb-4 pr-14">Add an app</h2>
+      <div className="field mx-5 flex h-10 shrink-0 items-center gap-2.5 focus-within:border-default-400">
         <Search className="size-4 shrink-0 text-default-400" />
         <input
-          autoFocus
+          data-initial-focus
           spellCheck={false}
+          role="combobox"
+          aria-label="Search apps"
+          aria-expanded={!repo && !url}
+          aria-controls="app-results"
+          aria-activedescendant={!repo && !url && found[sel] ? "result-" + sel : undefined}
           value={q}
           onChange={(e) => {
             setQ(e.target.value);
@@ -149,34 +176,38 @@ export default function AddDialog({ preset }: { preset: string | null }) {
           onKeyDown={(e) => {
             if (e.key === "ArrowDown") {
               e.preventDefault();
+              keyboard.current = true;
               setSel((s) => Math.max(0, Math.min(found.length - 1, s + 1)));
             }
             if (e.key === "ArrowUp") {
               e.preventDefault();
+              keyboard.current = true;
               setSel((s) => Math.max(0, s - 1));
             }
-            if (e.key === "Enter") {
+            if (e.key === "Enter" && !e.nativeEvent.isComposing) {
               if (repo) return;
               if (url) start(["add", nameFromUrl(url), url]);
               else if (found[sel]) pick(found[sel]);
             }
           }}
-          placeholder="Search apps, paste an MCP URL or owner/repo"
-          className="h-13 min-w-0 flex-1 bg-transparent text-[13.5px] outline-none placeholder:text-default-400"
+          placeholder="Search apps or paste a URL"
+          className="h-full min-w-0 flex-1 bg-transparent text-[13.5px] outline-none placeholder:text-default-400"
         />
       </div>
       {!url && !repo && (
-        <div className="p-2">
+        <div className="picker-filters shrink-0 px-3 py-3">
           <Categories
             value={category}
             onChange={(c) => {
               filter(c);
+              step.current?.querySelector("input")?.focus({ preventScroll: true });
               setSel(0);
             }}
           />
         </div>
       )}
-      <div className="max-h-[min(420px,60vh)] overflow-y-auto p-1.5">
+      <div id="app-results" ref={results} role={!repo && !url ? "listbox" : undefined}
+        aria-label="Apps" className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-2">
         {repo ? (
           <Plugin key={q} initial={q.trim()} />
         ) : url ? (
@@ -193,24 +224,24 @@ export default function AddDialog({ preset }: { preset: string | null }) {
             <button
               key={a.name}
               onClick={() => pick(a)}
-              onMouseMove={() => sel !== i && setSel(i)}
-              ref={(node) => {
-                if (node && i === sel) node.scrollIntoView({ block: "nearest" });
-              }}
+              role="option"
+              id={"result-" + i}
+              aria-selected={i === sel}
+              tabIndex={-1}
+              onPointerMove={e => { if (e.pointerType === "mouse" && sel !== i) setSel(i); }}
               className={cn(
-                "flex h-13 w-full items-center gap-3 rounded-xl px-3 text-left transition-colors duration-100",
-                sel === i && "bg-default-100 dark:bg-default-200/60",
+                "flex min-h-16 w-full items-center gap-3 rounded-[10px] px-3 py-2 text-left focus-visible:outline-offset-[-2px]",
+                sel === i && "bg-default-100 dark:bg-default-200",
               )}
             >
-              <AppIcon small name={a.name} />
-              <span className="w-32 shrink-0 truncate font-medium">{a.title}</span>
-              {a.community && <Badge tone="warning">Community</Badge>}
-              <span className="min-w-0 flex-1 truncate text-[12px] text-default-500">{a.about}</span>
-              {a.added && (
-                <span className={cn("shrink-0 text-[11.5px] text-default-400", sel === i && "text-primary")}>
-                  + another account
-                </span>
-              )}
+              <AppIcon name={a.name} />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate font-medium">{a.title}</span>
+                <span className="block truncate text-[12.5px] text-default-500">{a.about}</span>
+              </span>
+              {a.community && <Badge tone="warning" className="max-sm:hidden">Community</Badge>}
+              {a.added && <span className="shrink-0 text-xs text-default-500">Connected</span>}
+              <Plus className="size-4 shrink-0 text-default-500" />
             </button>
           ))
         )}
@@ -220,16 +251,17 @@ export default function AddDialog({ preset }: { preset: string | null }) {
           </div>
         )}
       </div>
-      <div className="flex items-center gap-3 border-t border-divider px-5 py-2.5 font-mono text-[11px] text-default-400">
+      <div className="hidden shrink-0 items-center gap-4 border-t border-divider px-5 py-3 text-xs text-default-500 sm:flex">
         <span>
           <kbd>↑↓</kbd> move
         </span>
         <span>
-          <kbd>↵</kbd> add
+          <kbd>↵</kbd> select
         </span>
         <span>
           <kbd>esc</kbd> close
         </span>
+        <span className="ml-auto">MCP URL or owner/repo</span>
       </div>
     </div>
   );
@@ -300,11 +332,11 @@ export function Custom() {
   const run = useRun();
   const id = name || nameFromUrl(url);
   return (
-    <section className="panel mx-auto max-w-3xl space-y-5">
-      <div className="segments">
+    <section className="space-y-5 border-t border-divider pt-5">
+      <div className="choice max-sm:grid max-sm:w-full max-sm:grid-cols-3 max-sm:[&_button]:justify-center max-sm:[&_button]:px-1">
         {["Remote MCP URL", "Plugin repository", "Local stdio"].map((v, i) => (
           <button key={v} aria-pressed={mode === i} onClick={() => set(i)}>
-            {v}
+            <span className="max-sm:hidden">{v}</span><span className="sm:hidden">{["Remote", "Plugin", "Local"][i]}</span>
           </button>
         ))}
       </div>

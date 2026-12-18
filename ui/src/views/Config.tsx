@@ -168,12 +168,12 @@ export default function Config({ secrets }: { secrets: boolean }) {
   const paths = settings?.path ?? [];
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-6">
       <div className="flex items-center gap-3">
         <div
           role="tablist"
           aria-label="Config view"
-          className="inline-flex shrink-0 gap-0.5 rounded-xl bg-default-100 p-[3px]"
+          className="segments"
         >
           {(
             [
@@ -189,12 +189,7 @@ export default function Config({ secrets }: { secrets: boolean }) {
                 role="tab"
                 aria-selected={active}
                 onClick={() => switchTab(id)}
-                className={cn(
-                  "flex h-7 items-center gap-1.5 rounded-[9px] px-2 sm:px-3 text-[12px] font-medium transition-colors",
-                  active
-                    ? "bg-content1 text-foreground shadow-card dark:bg-default-300/70"
-                    : "text-default-500 hover:text-foreground",
-                )}
+                className="flex items-center gap-1.5 max-sm:px-2"
               >
                 <Icon className="size-3.5" />
                 {label}
@@ -216,7 +211,7 @@ export default function Config({ secrets }: { secrets: boolean }) {
       {tab === "keys" ? (
         <Keys />
       ) : tab === "code" ? (
-        <Card className="flex h-[calc(100dvh-160px)] min-h-80 flex-col">
+        <Card className="flex h-[calc(100dvh-clamp(64px,10dvh,98px)-145px)] min-h-80 flex-col">
           <div className="flex h-10 shrink-0 items-center gap-2 border-b border-divider px-4 font-mono text-[11.5px]">
             <span className="text-default-500">~/.gw/</span>config.toml
           </div>
@@ -238,7 +233,7 @@ export default function Config({ secrets }: { secrets: boolean }) {
               }}
             />
           )}
-          <div className="flex h-8 shrink-0 items-center gap-4 border-t border-divider px-4 font-mono text-[10.5px] text-default-400">
+          <div className="flex min-h-8 shrink-0 flex-wrap items-center gap-x-4 border-t border-divider px-4 font-mono text-[10.5px] text-default-400">
             <span>
               <kbd>ctrl space</kbd> suggest
             </span>
@@ -249,14 +244,14 @@ export default function Config({ secrets }: { secrets: boolean }) {
           </div>
         </Card>
       ) : (
-        <div className="space-y-4">
+        <div className="space-y-8">
           <section>
-            <Label text="agent behavior" />
-            <Card className="divide-y divide-divider">
-              <div className="flex flex-wrap items-center justify-between gap-4 px-4 py-3.5">
+            <Label text="Agent behavior" />
+            <div className="settings-list">
+              <div className="flex flex-wrap items-center justify-between gap-4 max-lg:flex-col max-lg:items-start">
                 <div className="min-w-0 flex-1">
-                  <div className="text-[13px] font-medium">When agents use gw</div>
-                  <p className="mt-0.5 text-[12px] text-default-500">
+                  <div className="text-[14px] font-medium">When agents use gw</div>
+                  <p className="mt-0.5 text-[13px] text-default-500">
                     {useWhen === "relevant" ? (
                       "Auto-triggered whenever a request needs one of your apps. Agents see your app list up front."
                     ) : (
@@ -270,7 +265,7 @@ export default function Config({ secrets }: { secrets: boolean }) {
                 <div
                   role="radiogroup"
                   aria-label="When agents use gw"
-                  className="flex shrink-0 rounded-full bg-default-100 p-0.5 dark:bg-default-200/50"
+                  className="choice"
                 >
                   {(
                     [
@@ -285,12 +280,6 @@ export default function Config({ secrets }: { secrets: boolean }) {
                         role="radio"
                         aria-checked={on}
                         onClick={() => !on && updateSettings({ use_when: value })}
-                        className={cn(
-                          "h-7 rounded-full px-3 font-mono text-[11.5px] transition-colors duration-150",
-                          on
-                            ? "bg-background text-foreground shadow-sm"
-                            : "text-default-500 hover:text-foreground",
-                        )}
                       >
                         {label}
                       </button>
@@ -299,12 +288,12 @@ export default function Config({ secrets }: { secrets: boolean }) {
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-4 px-4 py-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-4 max-lg:flex-col max-lg:items-start">
                 <div className="min-w-0 flex-1">
-                  <div className="text-[13px] font-medium">Write tools</div>
+                  <div className="text-[14px] font-medium">Write tools</div>
                   <p
                     className={cn(
-                      "mt-0.5 text-[12px] text-default-500",
+                      "mt-0.5 text-[13px] text-default-500",
                       confirmMode === "off" && "text-danger-ink",
                     )}
                   >
@@ -319,7 +308,7 @@ export default function Config({ secrets }: { secrets: boolean }) {
                 <div
                   role="radiogroup"
                   aria-label="Write tools"
-                  className="flex shrink-0 rounded-full bg-default-100 p-0.5 dark:bg-default-200/50"
+                  className="choice"
                 >
                   {(
                     [
@@ -341,16 +330,7 @@ export default function Config({ secrets }: { secrets: boolean }) {
                           if (danger) setConfirmingAuto(true);
                           else updateSettings({ confirm: value });
                         }}
-                        className={cn(
-                          "inline-flex h-7 items-center gap-1 rounded-full px-3 font-mono text-[11.5px] transition-colors duration-150",
-                          on
-                            ? danger
-                              ? "bg-danger/15 text-danger-ink shadow-sm"
-                              : "bg-background text-foreground shadow-sm"
-                            : danger
-                              ? "text-warning-ink hover:text-danger-ink"
-                              : "text-default-500 hover:text-foreground",
-                        )}
+                        className={danger ? (on ? "bg-danger/15 text-danger-ink" : "text-warning-ink") : undefined}
                       >
                         {danger && <AlertTriangle className="size-3" aria-hidden />}
                         {label}
@@ -359,19 +339,19 @@ export default function Config({ secrets }: { secrets: boolean }) {
                   })}
                 </div>
               </div>
-            </Card>
+            </div>
           </section>
 
           <section>
             <Label text="Service & limits" />
-            <Card className="mb-3 divide-y divide-divider">
+            <div className="settings-list">
               {(
                 [
                   ["remote_idle_minutes", "Remote idle timeout", "minutes"],
                   ["max_response_chars", "Max response size", "characters"],
                 ] as const
               ).map(([field, label, unit]) => (
-                <label key={field} className="flex items-center gap-3 p-4">
+                <label key={field} className="flex items-center gap-3">
                   <span className="flex-1 font-medium">{label}</span>
                   <Input
                     className="w-28"
@@ -387,19 +367,18 @@ export default function Config({ secrets }: { secrets: boolean }) {
                       else el.value = String(settings?.[field]);
                     }}
                   />
-                  {unit}
+                  <span className="unit">{unit}</span>
                 </label>
               ))}
-            </Card>
-            <Card className="divide-y divide-divider">
-              <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+
+              <div className="flex items-center justify-between gap-4">
                 <div className="min-w-0 flex-1">
-                  <div className="text-[13px] font-medium">App idle timeout</div>
-                  <p className="mt-0.5 text-[12px] text-default-500">
+                  <div className="text-[14px] font-medium">App idle timeout</div>
+                  <p className="mt-0.5 text-[13px] text-default-500">
                     Stop an app server after this many minutes without a call.
                   </p>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-3">
                   <Input
                     type="number"
                     min={0}
@@ -410,18 +389,18 @@ export default function Config({ secrets }: { secrets: boolean }) {
                     className="w-20 text-right font-mono"
                     aria-label="App idle timeout in minutes"
                   />
-                  <span className="font-mono text-[11.5px] text-default-400">min</span>
+                  <span className="unit">minutes</span>
                 </div>
               </div>
 
-              <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+              <div className="flex items-center justify-between gap-4">
                 <div className="min-w-0 flex-1">
-                  <div className="text-[13px] font-medium">Service exit timeout</div>
-                  <p className="mt-0.5 text-[12px] text-default-500">
+                  <div className="text-[14px] font-medium">Service exit timeout</div>
+                  <p className="mt-0.5 text-[13px] text-default-500">
                     Stop the background gw service after this many minutes with no clients.
                   </p>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-3">
                   <Input
                     type="number"
                     min={0}
@@ -432,13 +411,13 @@ export default function Config({ secrets }: { secrets: boolean }) {
                     className="w-20 text-right font-mono"
                     aria-label="Service exit timeout in minutes"
                   />
-                  <span className="font-mono text-[11.5px] text-default-400">min</span>
+                  <span className="unit">minutes</span>
                 </div>
               </div>
 
-              <div className="px-4 py-3.5">
-                <div className="text-[13px] font-medium">Extra PATH folders</div>
-                <p className="mt-0.5 text-[12px] text-default-500">
+              <div className="py-3.5">
+                <div className="text-[14px] font-medium">Extra PATH folders</div>
+                <p className="mt-0.5 text-[13px] text-default-500">
                   Folders searched first when launching local MCP server commands.
                 </p>
                 {paths.length > 0 && (
@@ -446,7 +425,7 @@ export default function Config({ secrets }: { secrets: boolean }) {
                     {paths.map((dir) => (
                       <span
                         key={dir}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-default-100 px-2.5 py-1 font-mono text-[11.5px] text-foreground"
+                        className="inline-flex max-w-full break-all items-center gap-1.5 rounded-lg bg-default-100 px-2.5 py-1 font-mono text-[11.5px] text-foreground"
                       >
                         {dir}
                         <button
@@ -482,28 +461,28 @@ export default function Config({ secrets }: { secrets: boolean }) {
                   </Button>
                 </div>
               </div>
-            </Card>
+            </div>
           </section>
 
           {state && state.apps.length > 0 && (
             <section>
-              <Label text="connected apps" count={state.apps.length} />
-              <Card className="divide-y divide-divider">
+              <Label text="Connected apps" count={state.apps.length} />
+              <div className="settings-list">
                 {state.apps.map((app) => (
-                  <div key={app.id} className="flex items-center gap-3 px-4 py-2.5">
+                  <div key={app.id} className="flex items-center gap-3">
                     <Dot tone={dotOf(app)} />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
-                        <span className="truncate font-mono text-[12.5px] font-medium">{app.title ?? app.id}</span>
+                        <span className="truncate text-[14px] font-medium">{app.title ?? app.id}</span>
                         {app.alias && (
                           <span className="rounded-md bg-default-100 px-1.5 py-0.5 font-mono text-[10.5px] text-default-500">
                             {app.alias}
                           </span>
                         )}
                       </div>
-                      {app.about && <div className="truncate text-[11.5px] text-default-500">{app.about}</div>}
+                      {app.about && <div className="truncate text-[13px] text-default-500">{app.about}</div>}
                     </div>
-                    <Switch on={app.enabled} onChange={(enabled) => toggleApp(app.id, enabled)} />
+                    <Switch label={"Enable " + app.id} on={app.enabled} onChange={(enabled) => toggleApp(app.id, enabled)} />
                     <Button
                       variant="light"
                       size="sm"
@@ -515,7 +494,7 @@ export default function Config({ secrets }: { secrets: boolean }) {
                     </Button>
                   </div>
                 ))}
-              </Card>
+              </div>
             </section>
           )}
         </div>
@@ -549,7 +528,7 @@ function AutoAcceptDialog({
   return (
     <Dialog open={open} onClose={onClose} title="Turn on auto-accept?">
       <div className="p-6">
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2.5 pr-7">
           <span className="grid size-8 place-items-center rounded-xl bg-danger/15 text-danger-ink">
             <AlertTriangle className="size-4" />
           </span>
@@ -579,7 +558,7 @@ function AutoAcceptDialog({
           />
           <span>I understand that agents will be able to send, change and delete things without asking me.</span>
         </label>
-        <div className="mt-5 flex justify-end gap-2">
+        <div className="mt-5 flex flex-wrap justify-end gap-2">
           <Button variant="light" size="md" onClick={onClose}>
             Cancel
           </Button>

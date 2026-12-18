@@ -86,6 +86,7 @@ export function RunProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const t = timers.current;
     const key = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || document.querySelector('[role="dialog"], [role="menu"], [role="listbox"]')) return;
       if (e.key === "`" && !(e.target as HTMLElement).closest("input, textarea, .cm-editor") && used) {
         e.preventDefault();
         pinned.current = !open;
@@ -108,6 +109,7 @@ export function RunProvider({ children }: { children: ReactNode }) {
       {used && (
         <div data-console className="pointer-events-none fixed inset-x-0 bottom-0 z-50 flex justify-center px-4 pb-4">
           <div
+            inert={!open}
             onPointerDown={() => { pinned.current = true; }}
             className={cn(
               "w-full max-w-[960px] overflow-hidden rounded-2xl bg-term shadow-[0_8px_40px_-8px_rgb(0_0_0/0.5)] ring-1 ring-white/10 transition-[transform,opacity] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]",
@@ -132,7 +134,7 @@ export function RunProvider({ children }: { children: ReactNode }) {
                 </button>
               </span>
             </div>
-            <div className="h-[220px] px-3 py-2">
+            <div className="h-[min(220px,40dvh)] px-3 py-2">
               <Suspense fallback={null}>
                 <Xterm feed={feed} />
               </Suspense>

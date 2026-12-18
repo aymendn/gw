@@ -96,7 +96,10 @@ function IconImage({ fallback, url, id }: { fallback: React.ReactNode; url?: str
   const aliases: Record<string, string> = { drive: "google-drive", calendar: "google-calendar", "claude-code": "claude", "gemini-cli": "google-gemini" };
   const slug = aliases[id] ?? id;
   const simpleSlug = slug.replace(/[^a-z0-9]/g, "");
-  const sources = [url, `https://api.iconify.design/logos/${slug}.svg`, `https://cdn.simpleicons.org/${simpleSlug}`].filter((source): source is string => Boolean(source));
+  const iconOnly = ["claude", "google-gemini", "asana", "apify", "opencode"].includes(slug)
+    ? `https://api.iconify.design/logos/${slug}-icon.svg`
+    : null;
+  const sources = [url, iconOnly, `https://api.iconify.design/logos/${slug}.svg`, `https://cdn.simpleicons.org/${simpleSlug}`].filter((source): source is string => Boolean(source));
   return index < sources.length
     ? <img src={sources[index]} alt="" className="h-full w-full rounded-[inherit] object-contain p-[16%]" onError={() => setIndex((current) => current + 1)} />
     : fallback;

@@ -90,37 +90,28 @@ export default function Agents() {
           </Button>
         </div>
       )}
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+      <div className="divide-y divide-divider">
         {data.agents.map((a) => (
-          <section className="panel flex flex-col gap-4" key={a.id}>
-            <div className="line flex-wrap">
-              <AppIcon name={a.id} />
-              <h2 className="flex-1">{a.name}</h2>
-              <Badge tone={a.connected ? "success" : "default"}>
-                {a.connected ? "Connected" : a.installed ? "Not connected" : "Not installed"}
-              </Badge>
+          <section className="flex items-center gap-3 py-4" key={a.id}>
+            <AppIcon name={a.id} />
+            <div className="min-w-0 flex-1">
+              <h2 className="text-[14px]">{a.name}</h2>
+              <p className="muted truncate" title={a.config_path ?? undefined}>{a.config_path}</p>
+              <div className="mt-1 flex gap-3 text-xs text-default-500">
+                {([["MCP", a.connected], ["Skill", a.skill_installed]] as const).map(([name, on]) => (
+                  <span key={name} className="flex items-center gap-1">
+                    {on ? <Check className="size-3.5 text-success-ink" /> : <Minus className="size-3.5" />}
+                    {name}
+                  </span>
+                ))}
+              </div>
             </div>
-            <div className="line muted">
-              {[
-                ["MCP", a.connected],
-                ["Skill", a.skill_installed],
-              ].map(([name, on]) => (
-                <span key={String(name)} className="line">
-                  {on ? <Check className="size-4 text-success-ink" /> : <Minus className="size-4" />}
-                  {name}
-                </span>
-              ))}
-            </div>
-            <p className="muted break-all">{a.config_path}</p>
-            <Button
-              className="mt-auto"
-              size="md"
-              variant={a.connected ? "bordered" : "solid"}
-              disabled={busy || (!a.installed && !a.connected)}
-              onClick={() => update(a.id, a.connected)}
-            >
-              {a.connected ? "Disconnect" : "Connect"}
-            </Button>
+            {a.connected && <Badge className="max-sm:hidden" tone="success">Connected</Badge>}
+            {a.installed || a.connected ? (
+              <Button variant="bordered" disabled={busy} onClick={() => update(a.id, a.connected)}>
+                {a.connected ? "Disconnect" : "Connect"}
+              </Button>
+            ) : <span className="muted">Not installed</span>}
           </section>
         ))}
       </div>
@@ -136,8 +127,8 @@ export default function Agents() {
           ))}
         </section>
       )}
-      <section className="panel space-y-3">
-        <div className="line justify-between">
+      <section className="space-y-3 border-t border-divider pt-6">
+        <div className="line flex-wrap justify-between">
           <h2>Connect another client</h2>
           <div className="segments">
             {["JSON", "TOML"].map((v, i) => (

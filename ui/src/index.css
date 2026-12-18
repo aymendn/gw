@@ -4,7 +4,7 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
-/* HeroUI's palette, on a tighter scale. */
+
 :root {
   --background: #ffffff;
   --foreground: #19191d;
@@ -13,7 +13,7 @@
   --default-100: #f4f4f5;
   --default-200: #e4e4e7;
   --default-300: #d4d4d8;
-  --default-400: #adadad;
+  --default-400: #737373;
   --default-500: #64646e;
   --primary: #3566cd;
   --primary-foreground: #ffffff;
@@ -107,9 +107,9 @@
   --animate-fade: fade 90ms ease-out;
   --animate-page: page 200ms cubic-bezier(0.16, 1, 0.3, 1);
   --animate-view: view 240ms cubic-bezier(0.16, 1, 0.3, 1);
-  --animate-overlay-in: fade 200ms ease-out;
+  --animate-overlay-in: fade 130ms ease-out;
   --animate-overlay-out: fade-out 160ms ease-in forwards;
-  --animate-dialog-in: dialog-in 280ms cubic-bezier(0.16, 1, 0.3, 1);
+  --animate-dialog-in: dialog-in 170ms cubic-bezier(0.16, 1, 0.3, 1);
   --animate-dialog-out: dialog-out 140ms ease-in forwards;
   --animate-console-in: console-in 260ms cubic-bezier(0.16, 1, 0.3, 1);
   --shadow-dialog: 0 0 0 1px var(--divider), 0 24px 60px -12px rgb(0 0 0 / 0.35), 0 8px 20px -8px rgb(0 0 0 / 0.2);
@@ -145,7 +145,7 @@
 @keyframes dialog-in {
   from {
     opacity: 0;
-    transform: translateY(10px) scale(0.97);
+    transform: translateY(4px) scale(0.99);
   }
 }
 @keyframes dialog-out {
@@ -172,7 +172,7 @@
 @layer base {
   html {
     font-size: 14px;
-    scrollbar-gutter: stable;
+    background: var(--default-100);
   }
   body {
     @apply bg-background text-foreground font-sans antialiased;
@@ -196,7 +196,7 @@
     outline-offset: 2px;
   }
   h2 {
-    @apply text-lg font-semibold tracking-tight;
+    @apply text-[16px] font-medium tracking-tight;
   }
   select {
     @apply bg-default-100 rounded-lg px-2 py-1.5 text-sm;
@@ -209,7 +209,7 @@
 
 @layer components {
   .panel {
-    @apply min-w-0 rounded-2xl bg-content1 p-5 shadow-card;
+    @apply min-w-0 rounded-xl border border-divider bg-content1 p-5;
   }
   .muted {
     @apply text-[13px] leading-relaxed text-default-500;
@@ -220,23 +220,87 @@
   .notice {
     @apply flex flex-wrap items-center gap-3 rounded-xl border border-warning/20 bg-warning/10 p-3 text-sm text-warning-ink;
   }
-  .segments {
-    @apply flex w-fit max-w-full overflow-x-auto gap-0.5;
+  .segments, .filters {
+    @apply flex w-fit max-w-full flex-wrap items-center gap-1;
   }
-  .segments button,
-  .filters button {
-    @apply whitespace-nowrap rounded-[10px] px-2.5 py-1.5 text-[13px] font-medium text-default-500 hover:text-foreground;
+  .segments button, .filters button {
+    @apply whitespace-nowrap rounded-[9px] px-2.5 py-1.5 text-[13px] font-medium text-default-500 hover:bg-default-100/70 hover:text-foreground;
   }
-  .segments button[aria-pressed="true"] {
+  .segments button:is([aria-pressed=true], [aria-selected=true]), .filters button[aria-pressed=true] {
     @apply bg-default-100 text-foreground;
   }
-  .filters {
-    @apply flex flex-wrap gap-1;
+  .choice {
+    @apply inline-flex max-w-full flex-wrap gap-0.5 rounded-[11px] border border-divider bg-default-50 p-0.5;
   }
-  .filters button {
-    @apply rounded-full hover:bg-default-100;
+  .choice button {
+    @apply inline-flex items-center gap-1 rounded-[8px] px-2.5 py-1.5 text-[12.5px] text-default-500 hover:text-foreground;
   }
-  .filters button[aria-pressed="true"] {
-    @apply bg-foreground text-background;
+  .choice button:is([aria-checked=true], [aria-pressed=true]) {
+    @apply bg-content1 text-foreground shadow-card dark:bg-default-200;
   }
+  .field {
+    @apply h-9 rounded-[10px] border border-default-200 bg-default-100 px-3 text-[13px] outline-none transition-colors placeholder:text-default-400 hover:border-default-300 focus:border-default-400 focus:ring-2 focus:ring-primary/25 disabled:opacity-50;
+  }
+  .popup {
+    @apply z-50 max-w-[calc(100vw-20px)] overflow-hidden rounded-xl bg-content1 p-1 shadow-dialog animate-fade;
+  }
+  .menu-item {
+    @apply flex cursor-pointer select-none items-center gap-3 rounded-lg px-3 py-2 text-[13px] outline-none data-highlighted:bg-default-200/70;
+  }
+  .settings-list {
+    @apply divide-y divide-divider border-y border-divider;
+  }
+  .settings-list > :is(div,label) {
+    @apply px-0 py-4;
+  }
+  .settings-list input[type=number] {
+    @apply w-24 text-right font-sans tabular-nums;
+    appearance: textfield;
+  }
+  .settings-list input::-webkit-inner-spin-button { appearance: none; }
+  .settings-list .unit { @apply w-20 text-[12px] text-default-500; }
+  .settings-list > div:has(.choice) > div:first-child { @apply max-lg:flex-auto; }
+  details > summary {
+    @apply flex list-none items-center justify-between gap-3 rounded-md hover:text-default-500;
+  }
+  details > summary::-webkit-details-marker {display: none}
+  details > summary::after {
+    content: "";
+    @apply mr-2 size-2 rotate-45 border-r border-b border-default-400 transition-transform;
+  }
+  details[open] > summary::after { @apply -rotate-135; }
+  @media (min-width: 768px) { .cm-scroller { overscroll-behavior: contain; } }
+}
+@layer base {
+  .lucide { stroke-width: 1.7; }
+  button { touch-action: manipulation; }
+  button:enabled:active { opacity: .8; }
+  summary:focus-visible { outline: 2px solid var(--primary); }
+  [role=alert] { overflow-wrap: anywhere; }
+  select { @apply cursor-pointer border border-default-200; }
+}
+
+@layer components {
+  label.block > .field { @apply mt-1.5; }
+  [data-account] { scroll-margin-block-start: 6rem; }
+  .picker-filters .filters button[aria-pressed=true] { @apply bg-default-200; }
+  @media (max-width: 639px) {
+    .picker-filters .filters { @apply grid w-full grid-cols-4; }
+    .picker-filters button { @apply px-1; }
+    .settings-list .unit { @apply w-16; }
+    .settings-list input[type=number] { @apply w-20; }
+    [data-account] { scroll-margin-block-start: 8rem; }
+  }
+  @media (max-height: 440px) {
+    .picker-filters .filters { @apply flex w-full flex-nowrap overflow-x-auto; }
+    .picker-filters { @apply py-1; }
+  }
+}
+
+@layer base {
+  main :is(button, input, summary, textarea, [tabindex]) { scroll-margin-block: 4rem 1rem; }
+  @media (max-width: 639px) {
+    main :is(button, input, summary, textarea, [tabindex]) { scroll-margin-block-start: 7rem; }
+  }
+  aside button { scroll-margin-top: 3rem; }
 }

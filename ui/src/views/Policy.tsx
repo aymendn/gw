@@ -1,3 +1,4 @@
+import { Select } from "@/components/ui/select";
 import { useState } from "react";
 import { patch, refreshAll, type AgentOverride, type AppDetail, type AppRow, type ConfirmMode } from "@/api";
 import { Input } from "@/components/ui/input";
@@ -15,12 +16,13 @@ export default function Policy({ app, detail }: { app: AppRow; detail: AppDetail
   const expiry = app.auth_expires_at ?? detail.auth_expires_at;
   const minutes = expiry ? Math.ceil((expiry - Date.now() / 1000) / 60) : null;
   function change(name: string, delta: Partial<AgentOverride>) {
+    notify("");
     const current = overrides[name] ?? { allow: [], confirm: [], deny: [] };
     set({ ...overrides, [name]: { ...current, ...delta } });
   }
   return (
     <div className="space-y-6">
-      <section className="panel space-y-3">
+      <section className="space-y-3 border-b border-divider pb-5">
         <div className="line flex-wrap">
           <h2 className="flex-1">Authentication</h2>
           <Status rows={[app]} />
@@ -106,28 +108,13 @@ export default function Policy({ app, detail }: { app: AppRow; detail: AppDetail
             const row = overrides[name];
             return (
               <div className="line flex-wrap border-b border-divider py-2" key={name}>
-                <span className="flex-1">{name}</span>
-                <select
-                  aria-label={name + " access"}
-                  value={row?.enabled == null ? "" : String(row.enabled)}
-                  onChange={(e) => change(name, { enabled: e.target.value ? e.target.value === "true" : null })}
-                >
-                  <option value="">Inherit access</option>
-                  <option value="true">Enabled</option>
-                  <option value="false">Disabled</option>
-                </select>
-                <select
-                  aria-label={name + " writes"}
-                  value={row?.mode ?? ""}
-                  onChange={(e) => change(name, { mode: (e.target.value as ConfirmMode) || null })}
-                >
-                  <option value="">Inherit mode</option>
-                  {Object.entries(modes).map(([v, t]) => (
-                    <option key={v} value={v}>
-                      {t}
-                    </option>
-                  ))}
-                </select>
+                <span className="flex-1 max-sm:basis-full">{name}</span>
+                <Select label={name + " access"} value={row?.enabled == null ? "" : String(row.enabled)}
+                  options={[["", "Inherit access"], ["true", "Enabled"], ["false", "Disabled"]]}
+                  onChange={v => change(name, { enabled: v ? v === "true" : null })} />
+                <Select label={name + " writes"} value={row?.mode ?? ""}
+                  options={[["", "Inherit mode"], ...Object.entries(modes)]}
+                  onChange={v => change(name, { mode: (v as ConfirmMode) || null })} />
               </div>
             );
           })}

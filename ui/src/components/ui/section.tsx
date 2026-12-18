@@ -1,10 +1,10 @@
 import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
 
-/** A small mono heading above a card. */
+
 export function Label({ text, count, children, className }: { text: string; count?: number; children?: ReactNode; className?: string }) {
   return (
-    <div className={cn("mb-2 flex h-7 items-center gap-2 px-1 font-medium text-[13px] first-letter:uppercase", className)}>
+    <div className={cn("mb-3 flex min-h-7 items-center gap-2 font-medium text-[16px]", className)}>
       <span>{text}</span>
       {count !== undefined && <span className="text-default-400">{count}</span>}
       <div className="ml-auto flex items-center gap-1">{children}</div>
@@ -13,7 +13,7 @@ export function Label({ text, count, children, className }: { text: string; coun
 }
 
 export function Card({ children, className }: { children?: ReactNode; className?: string }) {
-  return <div className={cn("overflow-hidden rounded-2xl bg-content1 shadow-card", className)}>{children}</div>;
+  return <div className={cn("min-w-0 overflow-hidden rounded-xl border border-divider bg-content1", className)}>{children}</div>;
 }
 
 export function Empty({ children }: { children: ReactNode }) {

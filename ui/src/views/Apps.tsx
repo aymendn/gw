@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ChevronRight, Plus, Search, ArrowRight } from "lucide-react";
 import { plural, useApi, type AppRow, type State, type CatalogApp } from "@/api";
 import { go } from "@/router";
@@ -17,6 +17,7 @@ import { connections, matchesDiscover, sources, type Connection, type Source } f
 export default function Apps({ state, route }: { state?: State; route: string[] }) {
   const { data: catalog, error } = useApi<CatalogApp[]>("/catalog");
   const run = useRun();
+  const heading = useRef<HTMLDivElement>(null);
   const [view, set] = useState(0),
     [query, search] = useState(""),
     [category, filter] = useState("All");
@@ -61,6 +62,8 @@ export default function Apps({ state, route }: { state?: State; route: string[] 
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (
+        e.defaultPrevented ||
+        document.querySelector('[role="dialog"], [role="menu"], [role="listbox"]') ||
         route.length ||
         e.metaKey ||
         e.ctrlKey ||
@@ -85,17 +88,17 @@ export default function Apps({ state, route }: { state?: State; route: string[] 
   if (open) return <AppDialog id={open} state={state} />;
   return (
     <div className="space-y-8">
-      <div className="flex flex-wrap items-start justify-between gap-4">
+      <div ref={heading} className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <h1 className="text-2xl font-medium tracking-tight">Apps</h1>
           <p className="mt-1 text-default-500">Manage connected apps, accounts and plugins</p>
         </div>
         <div className="line">
-          <Button variant="bordered" onClick={() => { resetFilters(); set(1); }}>Browse directory</Button>
+          <Button variant="bordered" onClick={() => { resetFilters(); set(1); window.scrollTo(0, 0); }}>Browse directory</Button>
           <Button variant="solid" onClick={() => go("apps/add")}><Plus /> Add app</Button>
         </div>
       </div>
-      <div className="line flex-wrap justify-between">
+      <div className="line sticky top-0 z-10 flex-wrap justify-between bg-background py-2">
         <div className="segments">
           {["Connected", "Discover", "Custom & Plugins"].map((v, i) => (
             <button
@@ -103,6 +106,7 @@ export default function Apps({ state, route }: { state?: State; route: string[] 
               className="max-sm:px-2 max-sm:text-xs"
               aria-pressed={view === i}
               onClick={() => {
+                window.scrollTo(0, 0);
                 set(i);
                 resetFilters();
               }}
@@ -111,15 +115,23 @@ export default function Apps({ state, route }: { state?: State; route: string[] 
             </button>
           ))}
         </div>
-        <div className="line max-sm:w-full">
+        <div className="line max-sm:w-full max-sm:empty:hidden">
           {view !== 2 && (
             <label className="relative flex-1">
               <Search className="absolute left-3 top-2.5 size-4 text-default-500" />
               <Input
                 placeholder="Search apps"
-                className="bg-default-100 pl-9 border border-default-300 rounded-[10px] sm:w-60"
+                aria-label="Search apps" className="pl-9 sm:w-60"
                 value={query}
-                onChange={(e) => search(e.target.value)}
+                onChange={(e) => {
+                  search(e.target.value);
+                  // Keep the pinned search box still and show the start of the filtered list.
+                  const edge = heading.current?.getBoundingClientRect().bottom;
+                  if (edge !== undefined && heading.current) {
+                    const top = edge + parseFloat(getComputedStyle(heading.current).marginBottom);
+                    if (top < 0) window.scrollBy(0, top);
+                  }
+                }}
               />
             </label>
           )}
@@ -157,16 +169,16 @@ export default function Apps({ state, route }: { state?: State; route: string[] 
             <section className="pt-4">
               <div className="line mb-4 justify-between">
                 <h2>Discover more apps</h2>
-                <Button variant="light" onClick={() => set(1)}>
+                <Button variant="light" onClick={() => { set(1); window.scrollTo(0, 0); }}>
                   Browse all <ArrowRight />
                 </Button>
               </div>
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                 {preview.map((a) => (
-                  <button key={a.name} className="line panel p-3 hover:bg-default-100" onClick={() => pick(a)}>
+                  <button key={a.name} className="line min-w-0 rounded-[10px] border border-divider p-3 hover:bg-default-100" onClick={() => pick(a)}>
                     <AppIcon small name={a.name} />
                     <span className="min-w-0 text-left">
-                      <span className="block truncate text-sm font-medium">{a.title}</span>
+                      <span className="block truncate text-[14px] font-medium">{a.title}</span>
                       {a.community && <Badge tone="warning">Community</Badge>}
                     </span>
                     <Plus className="ml-auto size-4 shrink-0 text-default-500" />
@@ -216,24 +228,24 @@ export default function Apps({ state, route }: { state?: State; route: string[] 
           ) : !found.length ? (
             <Empty>No apps match these filters.</Empty>
           ) : (
-            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            <div className="divide-y divide-divider border-t border-divider">
               {found.map((a) => (
-                <article className="panel flex flex-col gap-3" key={a.name}>
+                <article className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-1 py-4 sm:grid-cols-[auto_minmax(0,1fr)_auto]" key={a.name}>
+                  <div className="row-span-3 self-start"><AppIcon name={a.name} /></div>
                   <div className="line flex-wrap">
-                    <AppIcon name={a.name} />
-                    <h2>{a.title}</h2>
+                    <h2 className="text-[14px]">{a.title}</h2>
                     {a.community && <Badge tone="warning">Community</Badge>}
                   </div>
-                  <p className="muted line-clamp-2" title={a.about}>
+                  <p className="muted col-start-2 line-clamp-2" title={a.about}>
                     {a.about}
                   </p>
-                  <div className="line mt-auto flex-wrap">
+                  <div className="line col-start-2 flex-wrap">
                     <Badge>{{ oauth: "OAuth", key: "API key", local: "Local" }[a.auth_kind]}</Badge>
                     {a.credential && <Badge>{a.credential}</Badge>}
                     {a.skills_count > 0 && <Badge>{plural(a.skills_count, "skill")}</Badge>}
                   </div>
-                  <Button size="md" variant="bordered" onClick={() => pick(a)}>
-                    {a.setup.length ? "View setup" : a.added ? "Connected · + Account" : "Connect"}
+                  <Button className="col-start-2 mt-2 justify-self-start sm:col-start-3 sm:row-span-3 sm:row-start-1 sm:mt-0" variant="bordered" onClick={() => pick(a)}>
+                    {a.setup.length ? "View setup" : a.added ? "Add account" : "Connect"}
                   </Button>
                 </article>
               ))}
@@ -257,8 +269,8 @@ export default function Apps({ state, route }: { state?: State; route: string[] 
           </div>
         )}
       </Dialog>
-      <Dialog open={adding} onClose={() => go("apps")} title="Add an app">
-        <AddDialog preset={route[1] ?? null} />
+      <Dialog wide open={adding} onClose={() => go("apps", true)} title="Add an app">
+        <AddDialog preset={route[1] ?? null} onClose={() => go("apps", true)} />
       </Dialog>
     </div>
   );
@@ -270,7 +282,7 @@ function Connected({ rows }: { rows: AppRow[] }) {
       className="group flex w-full items-center gap-3 border-b border-divider py-4 last:border-0 text-left transition-colors hover:bg-default-100/50">
       <AppIcon name={a.app} url={a.icon_url} />
       <span className="min-w-0 flex-1">
-        <span className="block truncate text-sm font-medium">{a.title || a.app}</span>
+        <span className="block truncate text-[14px] font-medium">{a.title || a.app}</span>
         <span className="muted mt-1 block truncate">{a.about || `${plural(rows.length, "account")} · ${a.tools === null ? "Tools not indexed" : plural(a.tools, "tool")}`}</span>
       </span>
       <span className="hidden text-xs text-default-500 sm:block">{plural(rows.length, "account")}</span>

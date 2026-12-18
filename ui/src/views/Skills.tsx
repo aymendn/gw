@@ -1,12 +1,12 @@
 import AppIcon from "@/components/AppIcon";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUpRight, Download, Plus, Trash2 } from "lucide-react";
+import { ConfirmDialog, NameDialog } from "@/components/ui/dialog";
 import { del, put, refreshAll, setCached, useApi, type Skills as SkillsData } from "@/api";
 import { useRun } from "@/run";
 import { go } from "@/router";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Code } from "@/components/code";
 import { Card, Label } from "@/components/ui/section";
 
@@ -39,13 +39,14 @@ export default function Skills({ name }: { name: string | null }) {
   const item = (p: string, label: string, sub?: string) => (
     <button
       key={p}
+      aria-current={pick?.name === p ? "page" : undefined}
       onClick={() => go(`skills/${p}`)}
       className={cn(
         "flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left hover:bg-default-100",
-        pick?.name === p && "bg-primary/12 text-primary hover:bg-primary/15",
+        pick?.name === p && "bg-default-100 text-foreground font-medium",
       )}
     >
-      <span className="truncate font-mono text-[12px]">{label}</span>
+      <span className="truncate text-[13px]" title={label}>{label}</span>
       {sub && <span className="ml-auto shrink-0 font-mono text-[10px] text-default-400">{sub}</span>}
     </button>
   );
@@ -60,25 +61,15 @@ export default function Skills({ name }: { name: string | null }) {
   };
 
   return (
-    <div className="grid sm:grid-cols-[226px_1fr] gap-5">
-      <aside className="space-y-4 max-sm:max-h-56 max-sm:overflow-auto">
-        <Label text="Skill library">
-          <Button variant="light" size="icon" title="new skill" onClick={() => setNaming("")}><Plus /></Button>
+    <div className="grid sm:grid-cols-[minmax(170px,27%)_minmax(0,1fr)] gap-5 sm:h-[max(320px,calc(100dvh-clamp(64px,10dvh,98px)-77px))]">
+      <aside className="min-w-0 space-y-4 max-sm:max-h-56 overflow-auto overscroll-contain pr-2">
+        <Label className="sticky top-0 z-10 bg-background pb-2" text="Skill library">
+          <Button variant="light" size="icon" aria-label="New skill" title="New skill" onClick={() => setNaming("")}><Plus /></Button>
         </Label>
-        {naming !== null && (
-          <Input
-            autoFocus
-            value={naming}
-            onChange={(e) => setNaming(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") create(naming);
-              if (e.key === "Escape") setNaming(null);
-            }}
-            onBlur={() => setNaming(null)}
-            placeholder="name, or app/name"
-            className="h-8 font-mono text-[12px]"
-          />
-        )}
+        <NameDialog open={naming !== null} title="New skill" action="Create skill" placeholder="my-skill"
+          value={naming ?? ""} onChange={setNaming} onClose={() => setNaming(null)} onSubmit={create}>
+          Use a name like meeting-notes, or app/name to keep it with a specific app.
+        </NameDialog>
         {data?.apps.map((a) => (
           <div key={a.app}>
             <button onClick={() => go(`apps/${a.app}`)} className="group mb-1.5 flex w-full items-center gap-2 px-2.5 text-[13px] font-medium hover:text-foreground">
@@ -108,7 +99,7 @@ export default function Skills({ name }: { name: string | null }) {
           </div>
         )}
       </aside>
-      <section className="min-w-0">
+      <section className="min-h-0 min-w-0">
         {pick?.kind === "offered" ? (
           <Card className="p-5">
             <div className="font-mono text-[13px]">{pick.name}</div>
@@ -118,7 +109,7 @@ export default function Skills({ name }: { name: string | null }) {
         ) : pick ? (
           <Editor key={pick.name} pick={pick} onDeleted={() => go("skills", true)} />
         ) : (
-          <Card className="h-[calc(100dvh-140px)] min-h-80" />
+          <Card className="h-[60dvh] sm:h-full min-h-80" />
         )}
       </section>
     </div>
@@ -168,25 +159,23 @@ function Editor({ pick, onDeleted }: { pick: Pick; onDeleted: () => void }) {
     : "";
 
   return (
-    <Card className="flex h-[calc(100dvh-140px)] min-h-80 flex-col">
+    <Card className="flex h-[60dvh] sm:h-full min-h-80 flex-col">
       <div className="flex h-10 shrink-0 items-center gap-2 border-b border-divider px-4 font-mono text-[11.5px]">
-        <span className="text-default-500">~/.gw/skills/</span>
-        <span>{pick.kind === "notes" ? `${pick.name}.md` : pick.name}</span>
+        <span className="hidden lg:inline text-default-500">~/.gw/skills/</span>
+        <span className="truncate">{pick.kind === "notes" ? `${pick.name}.md` : pick.name}</span>
         <span className={cn("ml-auto text-default-400", status && !["saving", "saved"].includes(status) && "text-danger-ink")}>
           {status}
         </span>
-        {pick.kind === "skill" && (confirm ? (
-          <span className="flex items-center gap-1">
-            <Button variant="light" onClick={() => setConfirm(false)}>keep</Button>
-            <Button variant="danger-flat" onClick={async () => {
+        {pick.kind === "skill" && (
+          <>
+            <Button variant="light" size="icon" title="Delete skill" onClick={() => setConfirm(true)}><Trash2 /></Button>
+            <ConfirmDialog open={confirm} onClose={() => setConfirm(false)} title="Delete skill?" action="Delete skill" onConfirm={async () => {
               await del(path);
               await refreshAll();
               onDeleted();
-            }}>delete</Button>
-          </span>
-        ) : (
-          <Button variant="danger" size="icon" title="delete" onClick={() => setConfirm(true)}><Trash2 /></Button>
-        ))}
+            }}>This permanently removes {pick.name} from your skill library.</ConfirmDialog>
+          </>
+        )}
       </div>
       {text === null ? <div className="flex-1" /> : (
         <Code value={text} language="markdown" onChange={change} onBlur={flush} onSave={flush} placeholder={hint} />

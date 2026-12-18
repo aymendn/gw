@@ -67,7 +67,21 @@ export default function App() {
 
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      const typing = (e.target as HTMLElement).closest("input, textarea, select, [contenteditable]");
+      if (e.defaultPrevented || document.querySelector('[role="dialog"], [role="menu"], [role="listbox"]')) return;
+      const target = e.target as HTMLElement;
+      const group = target.closest('[role="radiogroup"], [role="tablist"]');
+      if (group && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) {
+        const items = Array.from(group.querySelectorAll<HTMLButtonElement>("button:enabled"));
+        const offset = e.key === "ArrowLeft" ? -1 : 1;
+        const index = (items.indexOf(target as HTMLButtonElement) + offset + items.length) % items.length;
+        const next = items[e.key === "Home" ? 0 : e.key === "End" ? items.length - 1 : index];
+        e.preventDefault();
+        next?.focus();
+        // Access choices require explicit activation. Moving focus must not grant permissions.
+        if (group.getAttribute("role") === "tablist") next?.click();
+        return;
+      }
+      const typing = target.closest("input, textarea, select, [contenteditable]");
       if (e.key === "Escape" && !typing && route.length > 1 && (route[0] !== "apps" || route[1] !== "add")) return up();
       if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
       const n = Number(e.key);
@@ -86,18 +100,18 @@ export default function App() {
   return (
     <RunProvider>
       <div className="min-h-dvh md:flex bg-default-100">
-        <header className="flex flex-wrap items-center gap-3 p-3 md:sticky md:top-0 md:h-dvh md:w-[clamp(210px,17.4vw,300px)] md:shrink-0 md:flex-col md:items-stretch md:pt-8">
+        <header className="flex flex-wrap items-center gap-3 p-3 md:sticky md:top-0 md:h-dvh md:w-[clamp(210px,17.4vw,300px)] md:shrink-0 md:flex-col md:flex-nowrap md:items-stretch md:overflow-y-auto md:overscroll-contain md:pt-8">
           <button className="flex items-center gap-2 px-3 text-base font-medium" onClick={() => go("apps")}>
             <Logo size={21} /> gw
           </button>
-          <nav className="flex w-full overflow-auto max-md:order-last md:mt-6 md:flex-col">
+          <nav className="flex w-full gap-0.5 max-md:order-last max-md:justify-between md:mt-6 md:flex-col">
             {TABS.map((t, i) => (
               <button
                 key={t}
                 aria-current={tab === t ? "page" : undefined}
                 onClick={() => go(t)}
                 className={cn(
-                  "group capitalize flex h-9 max-sm:px-2 items-center gap-2.5 rounded-[11px] px-3 text-sm hover:bg-default-200/60",
+                  "group capitalize flex h-10 max-sm:px-1.5 items-center gap-2.5 rounded-[10px] px-3 text-[13.5px] max-sm:text-[12px] hover:bg-default-200/60",
                   tab === t && "bg-default-200",
                 )}
               >
@@ -110,7 +124,7 @@ export default function App() {
                 )}
                 <kbd
                   className={cn(
-                    "ml-auto hidden font-mono text-[10px] text-default-400 sm:inline",
+                    "ml-auto hidden font-mono text-[10px] text-default-400 md:inline",
                     tab !== t && "opacity-0 group-hover:opacity-100",
                   )}
                 >
@@ -135,7 +149,7 @@ export default function App() {
             <Button variant="light" size="sm" className="rounded-lg px-2" asChild>
               <a href={GITHUB_URL} target="_blank" rel="noopener noreferrer" title="Star gw on GitHub">
                 <GitHubIcon className="size-3.5" />
-                <span className="hidden sm:inline">GitHub</span>
+                <span className="hidden md:inline">GitHub</span>
                 <ArrowUpRight className="size-3 opacity-60" />
               </a>
             </Button>
@@ -145,13 +159,13 @@ export default function App() {
           </div>
         </header>
 
-        <main key={page} className="relative min-w-0 flex-1 rounded-xl bg-background px-5 pt-8 pb-32 md:px-10 md:pt-28"><div className="mx-auto max-w-[820px]">
+        <main key={page} className="relative min-w-0 flex-1 rounded-xl bg-background px-4 pt-7 pb-10 sm:px-7 md:px-10 md:pt-[clamp(64px,10dvh,98px)] md:pb-6"><div className="mx-auto max-w-[820px]">
           {error && (
             <p role="alert" className="notice">
               {error.message}
             </p>
           )}
-          {tab !== "apps" && <h1 className="mb-8 text-2xl font-medium capitalize tracking-tight">{tab}</h1>}
+          {tab !== "apps" && <h1 className="mb-7 text-2xl font-medium capitalize tracking-tight">{tab}</h1>}
           {tab === "apps" && <Apps state={state} route={rest} />}
           {tab === "skills" && <SkillsView name={rest.join("/") || null} />}
           {tab === "activity" && <Activity />}
