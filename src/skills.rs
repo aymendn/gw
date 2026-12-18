@@ -64,7 +64,135 @@ fn collect(dir: &Path, app: Option<&str>, out: &mut Vec<Skill>) {
     }
 }
 
+#[derive(Debug, Default, PartialEq)]
+pub struct SkillMeta {
+    pub description: Option<String>,
+    pub triggers: Vec<String>,
+    pub tools: Vec<String>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct MissingTool {
+    pub tool: String,
+    pub reason: String,
+}
+
+fn list_field(header: &str, key: &str) -> Vec<String> {
+    let mut lines = header.lines();
+    let Some(value) = lines.find_map(|l| l.strip_prefix(key)?.strip_prefix(':')) else {
+        return vec![];
+    };
+    let value = value.trim();
+    let clean = |s: &str| s.trim().trim_matches(['"', '\'']).trim().to_owned();
+    if value.is_empty() {
+        return lines
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map_while(|l| l.strip_prefix("- "))
+            .map(clean)
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    let value = value
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .unwrap_or(value);
+    let mut quote = None;
+    let mut start = 0;
+    let mut items = vec![];
+    for (i, c) in value.char_indices() {
+        if quote == Some(c) {
+            quote = None
+        } else if quote.is_none() && matches!(c, '"' | '\'') && value[start..i].trim().is_empty() {
+            quote = Some(c)
+        } else if quote.is_none() && c == ',' {
+            items.push(clean(&value[start..i]));
+            start = i + 1;
+        }
+    }
+    items.push(clean(&value[start..]));
+    items.retain(|v| !v.is_empty());
+    items
+}
+
 impl Skill {
+    pub fn meta(&self) -> SkillMeta {
+        let text = self.text().unwrap_or_default();
+        let header = split(&text).0;
+        SkillMeta {
+            description: field(header, "description"),
+            triggers: list_field(header, "triggers"),
+            tools: list_field(header, "tools"),
+        }
+    }
+    pub fn triggers(&self) -> Vec<String> {
+        self.meta().triggers
+    }
+    pub fn required_tools(&self) -> Vec<String> {
+        self.meta().tools
+    }
+    pub fn missing_tools(
+        &self,
+        config: &Config,
+        index: &Index,
+        client: Option<&str>,
+    ) -> Vec<MissingTool> {
+        use crate::policy::{self, Decision};
+        self.required_tools()
+            .into_iter()
+            .filter_map(|tool| {
+                let (app, name) = tool
+                    .split_once('.')
+                    .map_or((tool.as_str(), None), |(a, t)| (a, Some(t)));
+                let mut reason = "app not connected";
+                for (id, server) in config.enabled() {
+                    if id != app
+                        && (config.servers.contains_key(app)
+                            || !names_for(config, id).iter().any(|n| n == app))
+                    {
+                        continue;
+                    }
+                    let name = name?;
+                    let cached = index.servers.get(id)?;
+                    if let Some(t) = cached.iter().find(|t| t.name == name) {
+                        if policy::decide_for_client(config.confirm, server, t, client)
+                            != Decision::Deny
+                        {
+                            return None;
+                        }
+                        reason = "tool blocked by policy";
+                    } else if reason == "app not connected" {
+                        reason = "tool not found";
+                    }
+                }
+                Some(MissingTool {
+                    tool,
+                    reason: reason.into(),
+                })
+            })
+            .collect()
+    }
+    pub fn warning_note(
+        &self,
+        config: &Config,
+        index: &Index,
+        client: Option<&str>,
+    ) -> Option<String> {
+        let missing = self.missing_tools(config, index, client);
+        if missing.is_empty() {
+            return None;
+        }
+        let mut notes = missing
+            .iter()
+            .take(3)
+            .map(|m| format!("{} ({})", m.tool, m.reason))
+            .collect::<Vec<_>>();
+        if missing.len() > 3 {
+            notes.push(format!("{} more", missing.len() - 3))
+        }
+        Some(format!("Warning: {}", notes.join(", ")))
+    }
+
     /// The app it's for: the folder it's in.
     pub fn app(&self) -> Option<&str> {
         Some(self.name.split_once('/')?.0)
@@ -354,6 +482,40 @@ mod tests {
         (dir, home)
     }
 
+    #[test]
+    fn metadata_and_dependencies() {
+        let (_dir, h) = home(&[(
+            "x.md",
+            "---\ntriggers: ['one, two', standup]\ntools:\n  - gmail.search\n  - notion\n---\nBody",
+        )]);
+        let skill = find(&h, "x").unwrap();
+        assert_eq!(skill.triggers(), ["one, two", "standup"]);
+        assert_eq!(skill.required_tools(), ["gmail.search", "notion"]);
+        assert_eq!(list_field("tools: a, b", "tools"), ["a", "b"]);
+        let config =
+            Config::parse("[servers.gmail]\nurl='https://example.com'\ndeny=['search']").unwrap();
+        let mut index = Index::default();
+        assert_eq!(skill.missing_tools(&config, &index, None).len(), 1);
+        index.servers.insert("gmail".into(), vec![]);
+        assert_eq!(
+            skill.missing_tools(&config, &index, None)[0].reason,
+            "tool not found"
+        );
+        index
+            .servers
+            .get_mut("gmail")
+            .unwrap()
+            .push(rmcp::model::Tool::new(
+                "search",
+                "",
+                rmcp::model::JsonObject::new(),
+            ));
+        let warning = skill.warning_note(&config, &index, None).unwrap();
+        assert!(warning.contains("gmail.search (tool blocked by policy)"));
+        assert!(warning.contains("notion (app not connected)"));
+        fs::write(&skill.path, "# Plain").unwrap();
+        assert_eq!(skill.meta(), SkillMeta::default());
+    }
     #[test]
     fn headers() {
         for (text, want) in [

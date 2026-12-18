@@ -33,6 +33,10 @@ struct Origin {
     skill: String,
     /// Of SKILL.md as downloaded, to notice the person's own edits.
     digest: String,
+    #[serde(default)]
+    commit: Option<String>,
+    #[serde(default)]
+    files: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -65,6 +69,7 @@ pub struct PluginBundle {
 /// A skill in a source.
 #[derive(Debug, Clone, PartialEq)]
 struct Pack {
+    commit: Option<String>,
     /// Where it is in the source.
     dir: String,
     /// Relative to that. SKILL.md is one of them.
@@ -170,8 +175,24 @@ impl Source {
 
     /// All its skills, by name.
     async fn skills(&self) -> Result<BTreeMap<String, Pack>> {
-        let (paths, fallback) = self.list_files().await?;
-        Ok(packs(&paths, self.under(), &fallback))
+        // Git trees identify content, not the commit. Resolve the ref once for all downloads.
+        let mut pinned = self.clone();
+        let mut commit = None;
+        if let Self::GitHub { repo, branch, .. } = &mut pinned {
+            let url = format!("https://api.github.com/repos/{repo}/commits/{branch}");
+            let info: Value = serde_json::from_slice(&download(&url).await?)?;
+            *branch = info["sha"]
+                .as_str()
+                .context("missing GitHub commit")?
+                .to_owned();
+            commit = Some(branch.clone());
+        }
+        let (paths, fallback) = pinned.list_files().await?;
+        let mut found = packs(&paths, self.under(), &fallback);
+        for pack in found.values_mut() {
+            pack.commit.clone_from(&commit);
+        }
+        Ok(found)
     }
 
     async fn read_raw(&self, path: &str) -> Result<String> {
@@ -265,7 +286,14 @@ fn packs(paths: &[String], under: &str, fallback: &str) -> BTreeMap<String, Pack
         files.truncate(MAX_FILES - 1);
         files.insert(0, SKILL_MD.into());
         let dir = dir.to_owned();
-        out.insert(name, Pack { dir, files });
+        out.insert(
+            name,
+            Pack {
+                dir,
+                files,
+                commit: None,
+            },
+        );
     }
     out
 }
@@ -294,23 +322,98 @@ enum Done {
     Edited,
 }
 
-/// Download one skill as `name` (`notion/meeting-prep`).
-async fn install(home: &GwHome, source: &Source, pack: &Pack, name: &str) -> Result<Done> {
-    let dest = home.skills().join(name);
-    let existing = skills::find(home, name);
-    let text = source.read(pack, SKILL_MD).await?;
-    let digest = sha256_digest(text.as_bytes());
-    if let Some(existing) = &existing {
-        let current = sha256_digest(&fs::read(&existing.path)?);
-        match origin(existing.folder()) {
-            Some(origin) if origin.digest == current => {
-                if current == digest {
-                    return Ok(Done::Same);
-                }
-            }
-            _ => return Ok(Done::Edited),
+#[derive(Debug, Default)]
+struct SkillDiff {
+    added: Vec<String>,
+    modified: Vec<String>,
+    removed: Vec<String>,
+}
+fn diff_files(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> SkillDiff {
+    let mut diff = SkillDiff::default();
+    for (path, hash) in new {
+        match old.get(path) {
+            None => diff.added.push(path.clone()),
+            Some(previous) if previous != hash => diff.modified.push(path.clone()),
+            _ => {}
         }
     }
+    diff.removed = old
+        .keys()
+        .filter(|k| !new.contains_key(*k))
+        .cloned()
+        .collect();
+    diff
+}
+
+fn hashes(folder: &Path) -> Result<BTreeMap<String, String>> {
+    skills::files_in(folder)
+        .into_iter()
+        .filter(|p| skills::is_text(p))
+        .map(|p| {
+            let digest = sha256_digest(&fs::read(folder.join(&p))?);
+            Ok((p, digest.trim_start_matches("sha256:").to_owned()))
+        })
+        .collect()
+}
+
+fn line_summary(old: &str, new: &str) -> String {
+    let a: Vec<_> = old.lines().collect();
+    let b: Vec<_> = new.lines().collect();
+    if a == b {
+        return "+0 / -0 lines".into();
+    }
+    // Bound the longest-common-subsequence work for large documents.
+    if a.len().saturating_mul(b.len()) > 4_000_000 {
+        return format!("{} → {} total lines", a.len(), b.len());
+    }
+    let mut lengths = vec![0; b.len() + 1];
+    for x in &a {
+        let mut diagonal = 0;
+        for (j, y) in b.iter().enumerate() {
+            let above = lengths[j + 1];
+            lengths[j + 1] = if x == y {
+                diagonal + 1
+            } else {
+                above.max(lengths[j])
+            };
+            diagonal = above;
+        }
+    }
+    let common = lengths[b.len()];
+    format!("+{} / -{} lines", b.len() - common, a.len() - common)
+}
+
+/// Download one skill as `name` (`notion/meeting-prep`).
+async fn install(
+    home: &GwHome,
+    source: &Source,
+    pack: &Pack,
+    name: &str,
+    review: bool,
+) -> Result<Done> {
+    let dest = home.skills().join(name);
+    let existing = skills::find(home, name);
+    let from = source.address();
+    let mut source = source.clone();
+    if let (Source::GitHub { branch, .. }, Some(commit)) = (&mut source, &pack.commit) {
+        branch.clone_from(commit);
+    }
+    let previous = if let Some(existing) = &existing {
+        let Some(old) = origin(existing.folder()) else {
+            return Ok(Done::Edited);
+        };
+        let current = hashes(&dest)?;
+        if old.digest != sha256_digest(&fs::read(&existing.path)?)
+            || (!old.files.is_empty() && old.files != current)
+        {
+            return Ok(Done::Edited);
+        }
+        Some((old, current))
+    } else {
+        None
+    };
+    let text = source.read(pack, SKILL_MD).await?;
+    let digest = sha256_digest(text.as_bytes());
     let parent = dest.parent().context("no folder")?;
     let staging = parent.join(format!(".new-{}", std::process::id()));
     let _ = fs::remove_dir_all(&staging);
@@ -332,8 +435,57 @@ async fn install(home: &GwHome, source: &Source, pack: &Pack, name: &str) -> Res
             fs::create_dir_all(path.parent().context("no folder")?)?;
             fs::write(path, text)?;
         }
+        let files = hashes(&staging)?;
+        if let Some((old, current)) = previous {
+            if current == files {
+                return Ok(Done::Same);
+            }
+            let diff = diff_files(&current, &files);
+            // Older installs have no baseline for supporting files.
+            if old.files.is_empty()
+                && diff
+                    .modified
+                    .iter()
+                    .chain(&diff.removed)
+                    .any(|p| p != SKILL_MD)
+            {
+                return Ok(Done::Edited);
+            }
+            if review {
+                let lines = line_summary(&fs::read_to_string(dest.join(SKILL_MD))?, &text);
+                let mut question = format!(
+                    "Update {name} from {from}?\n{} → {}\nSKILL.md: {lines}",
+                    old.digest, digest
+                );
+                if let Some(commit) = &pack.commit {
+                    question.push_str(&format!(
+                        "\nCommit: {} → {commit}",
+                        old.commit.as_deref().unwrap_or("unknown")
+                    ));
+                }
+                for (label, paths) in [
+                    ("Added", diff.added),
+                    ("Modified", diff.modified),
+                    ("Removed", diff.removed),
+                ] {
+                    if !paths.is_empty() {
+                        question.push_str(&format!("\n{label}: {}", paths.join(", ")));
+                    }
+                }
+                match human::approve(&question) {
+                    Answer::Approved => {}
+                    Answer::Declined => bail!("update declined"),
+                    _ => bail!("update requires approval in a terminal"),
+                }
+            }
+            if hashes(&dest)? != current {
+                return Ok(Done::Edited);
+            }
+        }
         let origin = Origin {
-            from: source.address(),
+            files,
+            commit: pack.commit.clone(),
+            from,
             skill: pack.dir.rsplit('/').next().unwrap_or_default().to_owned(),
             digest,
         };
@@ -357,9 +509,14 @@ fn origin(folder: Option<&Path>) -> Option<Origin> {
 }
 
 /// Install several, saying how each went.
-async fn install_all(home: &GwHome, source: &Source, wanted: &[(String, &Pack)]) -> Result<()> {
+async fn install_all(
+    home: &GwHome,
+    source: &Source,
+    wanted: &[(String, &Pack)],
+    review: bool,
+) -> Result<()> {
     for (name, pack) in wanted {
-        match install(home, source, pack, name).await? {
+        match install(home, source, pack, name, review).await? {
             Done::New => println!("{name}: added."),
             Done::Updated => println!("{name}: updated."),
             Done::Same => println!("{name}: up to date."),
@@ -392,7 +549,7 @@ pub async fn add_for_app(home: &GwHome, app: &str, only: Option<&str>) -> Result
     if let Some(only) = only {
         ensure!(!wanted.is_empty(), "no skill {only} for {app}");
     }
-    install_all(home, &source, &wanted).await
+    install_all(home, &source, &wanted, false).await
 }
 
 #[derive(clap::Args)]
@@ -459,7 +616,7 @@ pub async fn add(home: &GwHome, args: Add) -> Result<()> {
         .collect();
     let names: Vec<&str> = wanted.iter().map(|(n, _)| n.as_str()).collect();
     approve(&source, "Add", &names)?;
-    install_all(home, &source, &wanted).await
+    install_all(home, &source, &wanted, false).await
 }
 
 fn approve(source: &Source, verb: &str, names: &[&str]) -> Result<()> {
@@ -498,8 +655,6 @@ pub async fn update(home: &GwHome, only: Option<&str>) -> Result<()> {
     for (from, list) in sources {
         let source = Source::parse(&from)?;
         let found = source.skills().await?;
-        let names: Vec<&str> = list.iter().map(|(n, _)| n.as_str()).collect();
-        approve(&source, "Update", &names)?;
         let mut wanted = Vec::new();
         for (name, theirs) in &list {
             match found
@@ -510,7 +665,7 @@ pub async fn update(home: &GwHome, only: Option<&str>) -> Result<()> {
                 None => println!("{name}: no longer published by {from}."),
             }
         }
-        install_all(home, &source, &wanted).await?;
+        install_all(home, &source, &wanted, true).await?;
     }
     Ok(())
 }
@@ -539,13 +694,25 @@ pub fn list(home: &GwHome) -> Result<()> {
         let about: String = about.chars().take(60).collect();
         println!("{mark} {name:<34} {about}");
     };
-    let (apps, general) = skills::overview(home, &Config::load(home)?, &Index::load(home));
+    let config = Config::load(home)?;
+    let index = Index::load(home);
+    let local = |skill: &skills::Skill, about: &str| {
+        line("*", &skill.name, about);
+        let triggers = skill.triggers();
+        if !triggers.is_empty() {
+            println!("  Triggers: {}", triggers.join(", "));
+        }
+        if let Some(note) = skill.warning_note(&config, &index, None) {
+            println!("  {note}");
+        }
+    };
+    let (apps, general) = skills::overview(home, &config, &index);
     for app in &apps {
         for note in &app.notes {
-            line("*", &note.name, "your notes");
+            local(note, "your notes");
         }
         for skill in &app.skills {
-            line("*", &skill.name, &skill.description());
+            local(skill, &skill.description());
         }
         for (name, description) in &app.offered {
             line("*", name, description);
@@ -555,7 +722,7 @@ pub fn list(home: &GwHome) -> Result<()> {
         }
     }
     for skill in &general {
-        line("*", &skill.name, &skill.description());
+        local(skill, &skill.description());
     }
     println!("\nAdd all of an app's:     gw skills add notion");
     println!("From a repository:       gw skills add OWNER/REPO [NAME] [--app APP]");
@@ -704,7 +871,7 @@ pub async fn install_plugin_skills(
             }
             None => name.clone(),
         };
-        install(home, &source, pack, &dest_name).await?;
+        install(home, &source, pack, &dest_name, false).await?;
         installed.push(dest_name);
     }
     Ok(installed)
@@ -714,6 +881,19 @@ pub async fn install_plugin_skills(
 mod tests {
     use super::*;
 
+    #[test]
+    fn integrity() {
+        let old: Origin = serde_json::from_str(r#"{"from":"x","skill":"s","digest":"d"}"#).unwrap();
+        assert!(old.files.is_empty() && old.commit.is_none());
+        let diff = diff_files(
+            &BTreeMap::from([("a".into(), "1".into()), ("b".into(), "2".into())]),
+            &BTreeMap::from([("b".into(), "3".into()), ("c".into(), "4".into())]),
+        );
+        assert_eq!(diff.added, ["c"]);
+        assert_eq!(diff.modified, ["b"]);
+        assert_eq!(diff.removed, ["a"]);
+        assert_eq!(line_summary("a\nb\nc", "a\nx\nc\ny"), "+2 / -1 lines");
+    }
     #[test]
     fn sources() {
         let address = |s: &str| Source::parse(s).map(|s| s.address());
@@ -784,7 +964,7 @@ mod tests {
         let source = Source::parse(dir.path().join("repo").to_str().unwrap()).unwrap();
         let get = async || {
             let found = source.skills().await.unwrap();
-            install(&home, &source, &found["one"], "app/one")
+            install(&home, &source, &found["one"], "app/one", false)
                 .await
                 .unwrap()
         };
@@ -798,6 +978,13 @@ mod tests {
         assert_eq!(get().await, Done::Updated);
         assert_eq!(skill.body().unwrap(), "v2");
 
+        fs::write(theirs.join("more/a.md"), "a2").unwrap();
+        assert_eq!(get().await, Done::Updated);
+        let extra = skill.folder().unwrap().join("more/a.md");
+        assert_eq!(origin(skill.folder()).unwrap().files["more/a.md"].len(), 64);
+        fs::write(&extra, "local").unwrap();
+        assert_eq!(get().await, Done::Edited);
+        fs::write(extra, "a2").unwrap();
         fs::write(&skill.path, "mine").unwrap();
         fs::write(theirs.join("SKILL.md"), "v3").unwrap();
         assert_eq!(get().await, Done::Edited);
