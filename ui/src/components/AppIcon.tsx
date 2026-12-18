@@ -131,9 +131,15 @@ const marks: Record<string, React.ReactNode> = {
 };
 // Iconify's Logos collection provides full-color marks; Simple Icons supplies a
 // broader, regularly updated monochrome collection. Keep local marks offline.
-function IconImage({ fallback, url }: { fallback: React.ReactNode; url?: string | null }) {
-  const [failed, setFailed] = useState(false);
-  return url && !failed ? <img src={url} alt="" className="h-full w-full rounded-[inherit] object-cover" onError={() => setFailed(true)} /> : fallback;
+function IconImage({ fallback, url, id }: { fallback: React.ReactNode; url?: string | null; id: string }) {
+  const [index, setIndex] = useState(0);
+  const aliases: Record<string, string> = { drive: "google-drive", calendar: "google-calendar", "claude-code": "claude", "gemini-cli": "google-gemini" };
+  const slug = aliases[id] ?? id;
+  const simpleSlug = slug.replace(/[^a-z0-9]/g, "");
+  const sources = [url, `https://api.iconify.design/logos/${slug}.svg`, `https://cdn.simpleicons.org/${simpleSlug}`].filter((source): source is string => Boolean(source));
+  return index < sources.length
+    ? <img src={sources[index]} alt="" className="h-full w-full rounded-[inherit] object-contain p-[16%]" onError={() => setIndex((current) => current + 1)} />
+    : fallback;
 }
 
 export default function AppIcon({ name, small = false, url }: { name: string; small?: boolean; url?: string | null }) {
@@ -150,7 +156,7 @@ export default function AppIcon({ name, small = false, url }: { name: string; sm
       }
       style={{ background: bg, color: id === "miro" ? "black" : "white" }}
     >
-      <IconImage key={id + (url ?? "")} url={url} fallback={marks[id] ? (
+      <IconImage key={id + (url ?? "")} id={id} url={url} fallback={marks[id] ? (
         <svg viewBox="0 0 24 24" className="w-[68%]">{marks[id]}</svg>
       ) : id[0]?.toUpperCase()} />
     </span>
