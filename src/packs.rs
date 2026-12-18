@@ -3,7 +3,7 @@
 //! Only text is taken, never programs. What a skill says is followed by agents that can
 //! reach the person's apps, so anything not from an app's own maker needs their yes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -12,6 +12,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use rmcp::model::sha256_digest;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::task::JoinSet;
 
 use crate::catalog;
@@ -43,6 +44,22 @@ enum Source {
         under: String,
     },
     Folder(PathBuf),
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PluginServer {
+    pub name: String,
+    pub url: Option<String>,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PluginBundle {
+    pub name: String,
+    pub description: String,
+    pub servers: Vec<PluginServer>,
+    pub skills: Vec<String>,
 }
 
 /// A skill in a source.
@@ -117,12 +134,11 @@ impl Source {
         packs.any(|p| p.from == address)
     }
 
-    /// All its skills, by name.
-    async fn skills(&self) -> Result<BTreeMap<String, Pack>> {
-        let (paths, under, fallback) = match self {
+    async fn list_files(&self) -> Result<(Vec<String>, String)> {
+        match self {
             Self::Folder(path) => {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
-                (skills::files_in(path), "", name.into_owned())
+                Ok((skills::files_in(path), name.into_owned()))
             }
             Self::GitHub {
                 repo,
@@ -131,7 +147,7 @@ impl Source {
             } => {
                 let url =
                     format!("https://api.github.com/repos/{repo}/git/trees/{branch}?recursive=1");
-                let tree: serde_json::Value = serde_json::from_slice(&download(&url).await?)?;
+                let tree: Value = serde_json::from_slice(&download(&url).await?)?;
                 let files = tree["tree"].as_array().into_iter().flatten();
                 let files = files
                     .filter(|f| f["type"] == "blob")
@@ -140,19 +156,27 @@ impl Source {
                     .collect();
                 let name = under.rsplit('/').next().filter(|n| !n.is_empty());
                 let name = name.or(repo.split('/').nth(1)).unwrap_or_default();
-                (files, under.as_str(), name.to_owned())
+                Ok((files, name.to_owned()))
             }
-        };
-        Ok(packs(&paths, under, &fallback))
+        }
     }
 
-    async fn read(&self, pack: &Pack, file: &str) -> Result<String> {
-        let path = match pack.dir.as_str() {
-            "" => file.to_owned(),
-            dir => format!("{dir}/{file}"),
-        };
+    fn under(&self) -> &str {
+        match self {
+            Self::Folder(_) => "",
+            Self::GitHub { under, .. } => under.as_str(),
+        }
+    }
+
+    /// All its skills, by name.
+    async fn skills(&self) -> Result<BTreeMap<String, Pack>> {
+        let (paths, fallback) = self.list_files().await?;
+        Ok(packs(&paths, self.under(), &fallback))
+    }
+
+    async fn read_raw(&self, path: &str) -> Result<String> {
         let bytes = match self {
-            Self::Folder(root) => fs::read(root.join(&path))?,
+            Self::Folder(root) => fs::read(root.join(path))?,
             Self::GitHub { repo, branch, .. } => {
                 let base = format!("https://raw.githubusercontent.com/{repo}/{branch}");
                 let mut url = url::Url::parse(&base)?;
@@ -165,6 +189,41 @@ impl Source {
         };
         ensure!(bytes.len() <= MAX_BYTES, "{path} is too big");
         String::from_utf8(bytes).with_context(|| format!("{path} isn't text"))
+    }
+
+    async fn read(&self, pack: &Pack, file: &str) -> Result<String> {
+        let path = match pack.dir.as_str() {
+            "" => file.to_owned(),
+            dir => format!("{dir}/{file}"),
+        };
+        self.read_raw(&path).await
+    }
+
+    async fn try_read_manifest(&self, tree_paths: &[String], rel: &str) -> Option<String> {
+        let rel = rel.trim_start_matches("./");
+        if !safe_relative(Path::new(rel)) {
+            return None;
+        }
+        match self {
+            Self::Folder(root) => {
+                let full = root.join(rel);
+                if !full.is_file() {
+                    return None;
+                }
+                self.read_raw(rel).await.ok()
+            }
+            Self::GitHub { under, .. } => {
+                let full = if under.is_empty() {
+                    rel.to_owned()
+                } else {
+                    format!("{under}/{rel}")
+                };
+                if !tree_paths.iter().any(|p| p == &full) {
+                    return None;
+                }
+                self.read_raw(&full).await.ok()
+            }
+        }
     }
 }
 
@@ -504,6 +563,153 @@ pub fn list(home: &GwHome) -> Result<()> {
     Ok(())
 }
 
+/// Inspect a Codex or Claude Code plugin bundle (GitHub `owner/repo` / URL or local folder).
+/// Discovers skills plus plugin metadata (`plugin.json`) and MCP servers (`.mcp.json` or inline `mcpServers`).
+pub async fn inspect_plugin(from: &str) -> Result<PluginBundle> {
+    let source = Source::parse(from)?;
+    let (paths, fallback) = source.list_files().await?;
+    let skills: Vec<String> = packs(&paths, source.under(), &fallback)
+        .into_keys()
+        .collect();
+
+    let mut name = fallback;
+    let mut description = String::new();
+    let mut servers = Vec::new();
+    let mut seen_servers = HashSet::new();
+    let mut extra_mcp_paths: Vec<String> = Vec::new();
+
+    for manifest in [
+        ".codex-plugin/plugin.json",
+        ".claude-plugin/plugin.json",
+        "plugin.json",
+    ] {
+        let Some(text) = source.try_read_manifest(&paths, manifest).await else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if let Some(n) = json
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            name = n.to_owned();
+        }
+        if let Some(d) = json.get("description").and_then(Value::as_str) {
+            description = d.to_owned();
+        }
+        match json.get("mcpServers") {
+            Some(Value::Object(map)) => {
+                parse_mcp_servers_map(map, &mut seen_servers, &mut servers);
+            }
+            Some(Value::String(path)) => {
+                extra_mcp_paths.push(path.clone());
+            }
+            _ => {}
+        }
+        break;
+    }
+
+    let mut mcp_candidates = extra_mcp_paths;
+    mcp_candidates.push(".mcp.json".to_owned());
+    mcp_candidates.push("mcp.json".to_owned());
+
+    for mcp_file in mcp_candidates {
+        let Some(text) = source.try_read_manifest(&paths, &mcp_file).await else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if let Some(map) = json.get("mcpServers").and_then(Value::as_object) {
+            parse_mcp_servers_map(map, &mut seen_servers, &mut servers);
+        } else if let Some(map) = json.as_object() {
+            parse_mcp_servers_map(map, &mut seen_servers, &mut servers);
+        }
+    }
+
+    Ok(PluginBundle {
+        name,
+        description,
+        servers,
+        skills,
+    })
+}
+
+fn parse_mcp_servers_map(
+    map: &serde_json::Map<String, Value>,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<PluginServer>,
+) {
+    for (name, val) in map {
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        let url = obj
+            .get("url")
+            .or_else(|| obj.get("serverUrl"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let (command, args) = match obj.get("command") {
+            Some(Value::String(cmd)) => {
+                let args = obj
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (Some(cmd.clone()), args)
+            }
+            Some(Value::Array(arr)) => {
+                let mut parts = arr.iter().filter_map(Value::as_str).map(str::to_owned);
+                (parts.next(), parts.collect())
+            }
+            _ => (None, Vec::new()),
+        };
+        if url.is_none() && command.is_none() {
+            continue;
+        }
+        if seen.insert(name.clone()) {
+            out.push(PluginServer {
+                name: name.clone(),
+                url,
+                command,
+                args,
+            });
+        }
+    }
+}
+
+/// Install all discovered skills from a plugin source under `app/<skill>` (or `<skill>` if `app` is None).
+/// Returns the installed skill names.
+pub async fn install_plugin_skills(
+    home: &GwHome,
+    from: &str,
+    app: Option<&str>,
+) -> Result<Vec<String>> {
+    home.ensure()?;
+    let source = Source::parse(from)?;
+    let found = source.skills().await?;
+    let mut installed = Vec::new();
+    for (name, pack) in &found {
+        let dest_name = match app {
+            Some(app) => {
+                let short = catalog::short_name(app, name);
+                format!("{app}/{short}")
+            }
+            None => name.clone(),
+        };
+        install(home, &source, pack, &dest_name).await?;
+        installed.push(dest_name);
+    }
+    Ok(installed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,5 +805,98 @@ mod tests {
 
         remove(&home, "app/one").unwrap();
         assert!(skills::all(&home).is_empty() && !home.skills().join("app").exists());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn inspects_and_installs_codex_and_claude_plugin_bundles() {
+        // 1. Codex plugin layout: `.codex-plugin/plugin.json` + `.mcp.json` + `skills/`
+        let dir = tempfile::tempdir().unwrap();
+        let codex_root = dir.path().join("my-codex-plugin");
+        fs::create_dir_all(codex_root.join(".codex-plugin")).unwrap();
+        fs::create_dir_all(codex_root.join("skills/triage")).unwrap();
+        fs::write(
+            codex_root.join(".codex-plugin/plugin.json"),
+            r#"{
+                "name": "acme-codex",
+                "description": "Acme workflow bundle"
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            codex_root.join(".mcp.json"),
+            r#"{
+                "mcpServers": {
+                    "acme-remote": { "url": "https://mcp.acme.example/mcp" },
+                    "acme-local": { "command": "npx", "args": ["-y", "@acme/mcp@1.0.0"] }
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            codex_root.join("skills/triage/SKILL.md"),
+            "---\ndescription: Triage issues.\n---\nCheck open issues.\n",
+        )
+        .unwrap();
+
+        let bundle = inspect_plugin(codex_root.to_str().unwrap()).await.unwrap();
+        assert_eq!(bundle.name, "acme-codex");
+        assert_eq!(bundle.description, "Acme workflow bundle");
+        assert_eq!(bundle.skills, vec!["triage"]);
+        assert_eq!(bundle.servers.len(), 2);
+        assert_eq!(bundle.servers[0].name, "acme-remote");
+        assert_eq!(
+            bundle.servers[0].url.as_deref(),
+            Some("https://mcp.acme.example/mcp")
+        );
+        assert_eq!(bundle.servers[1].name, "acme-local");
+        assert_eq!(bundle.servers[1].command.as_deref(), Some("npx"));
+        assert_eq!(bundle.servers[1].args, vec!["-y", "@acme/mcp@1.0.0"]);
+
+        // Install skills under an app namespace and verify.
+        let home = GwHome::at(dir.path().join("gw"));
+        let installed = install_plugin_skills(&home, codex_root.to_str().unwrap(), Some("acme"))
+            .await
+            .unwrap();
+        assert_eq!(installed, vec!["acme/triage"]);
+        assert!(skills::find(&home, "acme/triage").is_some());
+
+        // 2. Claude plugin layout: `.claude-plugin/plugin.json` with inline `mcpServers`
+        let claude_root = dir.path().join("my-claude-plugin");
+        fs::create_dir_all(claude_root.join(".claude-plugin")).unwrap();
+        fs::create_dir_all(claude_root.join("skills/meeting-prep")).unwrap();
+        fs::write(
+            claude_root.join(".claude-plugin/plugin.json"),
+            r#"{
+                "name": "notion-plugin",
+                "description": "Notion Claude plugin",
+                "mcpServers": {
+                    "notion": { "url": "https://mcp.notion.com/mcp" }
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            claude_root.join("skills/meeting-prep/SKILL.md"),
+            "---\ndescription: Prep meetings.\n---\nGather notes.\n",
+        )
+        .unwrap();
+
+        let bundle = inspect_plugin(claude_root.to_str().unwrap()).await.unwrap();
+        assert_eq!(bundle.name, "notion-plugin");
+        assert_eq!(bundle.description, "Notion Claude plugin");
+        assert_eq!(bundle.skills, vec!["meeting-prep"]);
+        assert_eq!(bundle.servers.len(), 1);
+        assert_eq!(bundle.servers[0].name, "notion");
+        assert_eq!(
+            bundle.servers[0].url.as_deref(),
+            Some("https://mcp.notion.com/mcp")
+        );
+
+        // Install as general skill (app = None).
+        let general = install_plugin_skills(&home, claude_root.to_str().unwrap(), None)
+            .await
+            .unwrap();
+        assert_eq!(general, vec!["meeting-prep"]);
+        assert!(skills::find(&home, "meeting-prep").is_some());
     }
 }

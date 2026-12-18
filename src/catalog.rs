@@ -36,6 +36,9 @@ pub struct App {
     /// Secret name -> how to get it.
     #[serde(default)]
     pub secrets: BTreeMap<String, String>,
+    /// Preferred tool names to highlight first in summaries.
+    #[serde(default)]
+    pub featured_tools: Vec<String>,
     /// Becomes `[servers.<name>]`.
     server: toml::Table,
 }
@@ -135,6 +138,37 @@ impl App {
     pub fn help(&self, name: &str, account: Option<&str>) -> Option<&str> {
         let found = self.secrets.iter().find(|(k, _)| fill(k, account) == name);
         found.map(|(_, help)| help.as_str())
+    }
+
+    /// How the user connects this built-in app (`oauth`, `key`, or `local`).
+    pub fn auth_kind(&self) -> &'static str {
+        if self.server.contains_key("command") {
+            "local"
+        } else if self.server.contains_key("bearer") || self.server.contains_key("headers") {
+            "key"
+        } else {
+            "oauth"
+        }
+    }
+
+    /// Number of maker skills bundled in the catalog for this app.
+    pub fn skills_count(&self) -> usize {
+        self.skills.as_ref().map_or(0, |s| s.names.len())
+    }
+}
+
+/// UI category for a built-in app name (or server id).
+pub fn category(id: &str) -> &'static str {
+    let name = of(id).map_or(id, |a| a.name);
+    match name {
+        "gmail" | "calendar" | "drive" | "google-tasks" | "youtube" => "Google",
+        "ticktick" | "todoist" | "clickup" | "linear" | "atlassian" | "monday" => "Tasks",
+        "notion" | "airtable" | "dropbox" | "granola" | "fireflies" | "miro" => "Notes",
+        "canva" | "webflow" => "Design",
+        "github" | "sentry" | "vercel" | "supabase" | "neon" | "cloudflare" | "posthog"
+        | "huggingface" | "context7" | "deepwiki" => "Dev",
+        "stripe" | "paypal" | "intercom" | "zapier" | "apify" | "exa" => "Data",
+        _ => "Other",
     }
 }
 

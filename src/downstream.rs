@@ -6,7 +6,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use process_wrap::tokio::{CommandWrap, ProcessGroup};
@@ -28,6 +28,7 @@ use crate::home::GwHome;
 use crate::human::{self, Answer};
 use crate::index::{Index, Offered};
 use crate::sandbox::{self, Launch, Sandbox};
+use crate::vault::Vault;
 use crate::{login, skills, trust};
 
 const START_TIMEOUT: u64 = 90; // the first `npx`/`uvx` run downloads the server
@@ -54,6 +55,7 @@ pub struct Running {
     sandbox: Option<Arc<Mutex<Sandbox>>>,
     /// The settings it was started, and approved, with.
     fingerprint: String,
+    is_remote: bool,
     pub tools: Vec<Tool>,
     /// How many skills it offers itself.
     pub skills: usize,
@@ -65,7 +67,11 @@ pub struct NeedsSignIn(pub String);
 
 impl std::fmt::Display for NeedsSignIn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{0} needs signing in: run `gw auth {0}`", self.0)
+        write!(
+            f,
+            "{0} needs signing in — call `gw_connect` for a sign-in link (or run `gw auth {0}`)",
+            self.0
+        )
     }
 }
 
@@ -138,28 +144,94 @@ impl Manager {
         tool: &str,
         args: JsonObject,
     ) -> Result<CallToolResult> {
+        self.call_with_retry(config, id, tool, args, false).await
+    }
+
+    pub async fn call_with_retry(
+        &self,
+        config: &Config,
+        id: &str,
+        tool: &str,
+        args: JsonObject,
+        retry_on_transport_drop: bool,
+    ) -> Result<CallToolResult> {
         let secs = config.server(id)?.call_timeout_secs.unwrap_or(CALL_TIMEOUT);
-        let (service, sandbox, _in_use) = self.acquire(config, id).await?;
-        let params = CallToolRequestParams::new(tool.to_owned()).with_arguments(args);
-        let result =
-            tokio::time::timeout(Duration::from_secs(secs), service.call_tool(params)).await;
-        drop(service);
-        if let Some(sandbox) = sandbox {
-            let saved = tokio::task::spawn_blocking(move || sandbox.lock().unwrap().save()).await;
-            if let Ok(Err(e)) = saved {
-                eprintln!("gw: saving {id}'s files: {e:#}");
+        let attempts = if retry_on_transport_drop { 2 } else { 1 };
+        for attempt in 0..attempts {
+            let result = {
+                let (service, sandbox, _in_use) = self.acquire(config, id).await?;
+                let params =
+                    CallToolRequestParams::new(tool.to_owned()).with_arguments(args.clone());
+                let res =
+                    tokio::time::timeout(Duration::from_secs(secs), service.call_tool(params))
+                        .await;
+                drop(service);
+                if let Some(sandbox) = sandbox {
+                    let saved =
+                        tokio::task::spawn_blocking(move || sandbox.lock().unwrap().save()).await;
+                    if let Ok(Err(e)) = saved {
+                        eprintln!("gw: saving {id}'s files: {e:#}");
+                    }
+                }
+                res
+            };
+            match result {
+                Ok(Err(e)) if e.is_authorization_required() => {
+                    let e = NeedsSignIn(id.to_owned());
+                    Index::set_problem(&self.home, id, &e.to_string());
+                    return Err(e.into());
+                }
+                Ok(Err(e)) if attempt + 1 < attempts && is_transport_drop(&e) => {
+                    self.stop(id).await;
+                    continue;
+                }
+                Ok(result) => return result.with_context(|| format!("{id}.{tool} failed")),
+                Err(_) => {
+                    bail!(
+                        "{id}.{tool} did not answer within {secs}s; it may still have taken effect"
+                    )
+                }
             }
         }
-        match result {
-            Ok(Err(e)) if e.is_authorization_required() => {
-                let e = NeedsSignIn(id.to_owned());
-                Index::set_problem(&self.home, id, &e.to_string());
-                Err(e.into())
+        unreachable!()
+    }
+
+    /// Background warm-up: start approved, enabled servers that have no cached tools yet and
+    /// no known problems, populating the index automatically.
+    pub async fn warm_up(&self, config: &Config) {
+        let home = self.home.clone();
+        let vault = tokio::task::spawn_blocking(move || Vault::open(&home).ok())
+            .await
+            .ok()
+            .flatten();
+        let Some(vault) = vault else {
+            return;
+        };
+        let index = Index::load(&self.home);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        for (id, server) in config.enabled() {
+            if index.servers.contains_key(id) {
+                continue;
             }
-            Ok(result) => result.with_context(|| format!("{id}.{tool} failed")),
-            Err(_) => {
-                bail!("{id}.{tool} did not answer within {secs}s; it may still have taken effect")
+            if !trust::is_approved(config, id, server, &vault) {
+                continue;
             }
+            if index
+                .problem_with_logins(
+                    id,
+                    server,
+                    Some(&vault.data.secrets),
+                    Some(&vault.data.logins),
+                    now,
+                )
+                .is_some()
+            {
+                continue;
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(10), self.ensure_started(config, id))
+                .await;
         }
     }
 
@@ -209,12 +281,22 @@ impl Manager {
         }
     }
 
-    pub async fn stop_idle(&self, idle: Duration) {
+    pub async fn stop_idle(&self, config: &Config) {
+        let local_idle = Duration::from_secs(config.idle_minutes * 60);
+        let remote_idle = Duration::from_secs(config.remote_idle_minutes * 60);
         let slots: Vec<Arc<Slot>> = self.slots.lock().unwrap().values().cloned().collect();
         for slot in slots {
             // Busy starting or stopping: look again next time.
             let Ok(mut state) = slot.state.try_lock() else {
                 continue;
+            };
+            let Some(running) = state.as_ref() else {
+                continue;
+            };
+            let idle = if running.is_remote {
+                remote_idle
+            } else {
+                local_idle
             };
             // Calls register under this same lock, so `active` can't go up meanwhile.
             let idle_now = slot.active.load(Ordering::SeqCst) == 0
@@ -323,13 +405,29 @@ pub async fn start(
     if let Err(e) = Index::store(home, id, tools.clone(), skills.clone()) {
         eprintln!("gw: {e:#}");
     }
+    if let Some(stored) = &launch.login
+        && let Some(ident) = login::extract_identity(stored)
+    {
+        Index::set_identity(home, id, &ident);
+    }
     Ok(Running {
         service: Arc::new(service),
         sandbox,
         fingerprint: trust::fingerprint(config, server),
+        is_remote: server.url.is_some(),
         tools,
         skills: skills.len(),
     })
+}
+
+fn is_transport_drop(err: &rmcp::ServiceError) -> bool {
+    if err.is_authorization_required() {
+        return false;
+    }
+    matches!(
+        err,
+        rmcp::ServiceError::TransportClosed | rmcp::ServiceError::TransportSend(_)
+    )
 }
 
 /// One line, short enough to list next to an app.

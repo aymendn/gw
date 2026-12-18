@@ -17,6 +17,7 @@ mod index;
 mod legacy;
 mod login;
 mod manage;
+mod migrations;
 mod packs;
 mod policy;
 mod sandbox;
@@ -24,6 +25,7 @@ mod service;
 mod skills;
 mod trust;
 mod tui;
+mod update;
 mod vault;
 mod web;
 
@@ -51,6 +53,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Download and install the latest gw release
+    Update,
     /// Get started: create gw's folder and connect your AI agents
     Setup {
         /// Don't touch any AI agent's settings
@@ -89,6 +93,9 @@ enum Command {
         /// Disconnect instead
         #[arg(long)]
         remove: bool,
+        /// Remove conflicting global agent instructions
+        #[arg(long)]
+        fix: bool,
     },
     /// List, add or update skills: instructions that teach agents to use your apps well
     Skills {
@@ -108,6 +115,7 @@ enum Command {
         force: bool,
     },
     /// Refresh the searchable tool list of one app, or all
+    #[command(hide = true, alias = "refresh")]
     Index { server: Option<String> },
     /// Stop one app, or the whole service
     Stop { server: Option<String> },
@@ -160,6 +168,7 @@ fn main() {
 
 fn run(cli: Cli) -> Result<()> {
     let home = GwHome::resolve()?;
+    migrations::run(&home)?;
     let rt = manage::runtime;
     let show_hint = !matches!(
         cli.command,
@@ -171,6 +180,7 @@ fn run(cli: Cli) -> Result<()> {
             | Command::Secret(SecretCmd::Get { .. })
     );
     let res = match cli.command {
+        Command::Update => rt()?.block_on(update::run(&home)),
         Command::Setup {
             no_agents,
             use_when,
@@ -183,7 +193,21 @@ fn run(cli: Cli) -> Result<()> {
         Command::Tui => tui::run(&home),
         Command::Ui { port, no_open } => rt()?.block_on(web::run(&home, port, !no_open)),
         Command::Guide => manage::guide(&home),
-        Command::Agents { remove } => agents::run(remove),
+        Command::Agents { remove, fix } => {
+            if fix {
+                let fixed = agents::fix_conflicts(&home)?;
+                if fixed.is_empty() {
+                    println!("No conflicting agent rules found.");
+                } else {
+                    for path in fixed {
+                        println!("Cleaned {path}");
+                    }
+                }
+                Ok(())
+            } else {
+                agents::run(remove)
+            }
+        }
         Command::Skills { command } => match command {
             None => packs::list(&home),
             Some(SkillsCmd::Add(args)) => rt()?.block_on(packs::add(&home, args)),

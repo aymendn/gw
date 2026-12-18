@@ -57,14 +57,21 @@ If a work account blocks this, its Google administrator has to allow it.
 
 ## Use the apps
 
-1. `gw_skills` lists the apps, whether each is ready, and skills for no app in particular.
-   An app marked NOT READY needs the command shown next to it before it can be used.
-2. `gw_skill` with an app's name opens it: the user's notes (follow them) and a list of
-   skills for that app. Read one with `gw_skill` when it fits the task, such as
-   `notion/meeting-prep`.
-3. `gw_search` finds tools, `gw_call` runs them.
+gw exposes five MCP tools:
 
-When an app has several accounts (`gmail`, `gmail-work`), `gw_skills` lists them with
+1. `gw_search`: call with empty arguments to list the user's apps, their readiness, accounts,
+   and available skills. Call with a query (or batch `queries`) to find tools — results
+   include inline parameter schemas, accounts, and the user's app notes (follow them). Tools
+   are cached automatically on startup and refreshed on-demand during `gw_search`.
+2. `gw_call`: run a single tool or a parallel batch of `calls`.
+3. `gw_connect`: check an app's authentication status or generate a clickable OAuth sign-in /
+   reconnect link right in chat. Whenever an app needs sign-in or its token expires, call
+   `gw_connect` and show the clickable Connect Link to the user in chat.
+4. `gw_describe`: batch full parameter schema lookup when inline schemas aren't enough.
+5. `gw_skill`: read deeper workflows and playbooks (such as `notion/meeting-prep`) when one
+   fits the task.
+
+When an app has several accounts (`gmail`, `gmail-work`), `gw_search` lists them with
 their aliases. Call `gmail.tool` with `account` set to the one the user means; leave it out
 for the default. With no default and nothing said, gw refuses: ask the user which one. Say
 which account you used. If you don't have these tools, restart the agent; if that doesn't help, run
@@ -105,9 +112,9 @@ what it does.
 
 | Symptom | Do |
 |---|---|
-| "needs signing in" | `gw auth NAME` |
+| "needs signing in" or token expired | Call `gw_connect` for the app and show the clickable Connect Link to the user in chat (or run `gw auth NAME`) |
 | "needs you once" (old encrypted vault) | The user runs `gw status` in a terminal |
-| A tool isn't found | `gw index NAME`, then search again |
+| A tool isn't found | Call `gw_search` again with broader terms or empty args (tools are cached automatically on startup and on-demand during `gw_search`) |
 | A local app won't start | Read `~/.gw/logs/NAME.log` |
 | New computer | Old: `gw export FILE`. New: `gw import FILE`, then delete FILE |
 

@@ -61,6 +61,11 @@ impl GwHome {
         self.root.join("skills")
     }
 
+    /// Tracks agent auto-sync preferences (e.g. explicitly disconnected agents).
+    pub fn agents_state(&self) -> PathBuf {
+        self.root.join("agents-state.json")
+    }
+
     /// Cached tool lists, so searching never starts a server.
     pub fn tools_cache(&self) -> PathBuf {
         self.cache().join("tools.json")

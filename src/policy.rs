@@ -7,7 +7,7 @@
 
 use rmcp::model::Tool;
 
-use crate::config::{ConfirmMode, Server};
+use crate::config::{AgentPolicy, ConfirmMode, Server};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
@@ -73,6 +73,77 @@ const WRITE: &[&str] = &[
     "publish",
 ];
 
+/// Normalize a client name to lowercase alphanumeric tokens separated by single hyphens.
+fn normalize_client(name: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = true;
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    if out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+/// Find the per-agent policy matching `client`, if any.
+/// Matches case-insensitively: exact lowercase match first, then normalized
+/// alphanumeric/hyphen match (e.g. `"Claude Code"` matches `"claude-code"` or `"claude"`).
+pub fn agent_policy<'a>(server: &'a Server, client: Option<&str>) -> Option<&'a AgentPolicy> {
+    let client = client.map(str::trim).filter(|c| !c.is_empty())?;
+    if let Some((_, policy)) = server
+        .agents
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(client))
+    {
+        return Some(policy);
+    }
+    let norm = normalize_client(client);
+    if norm.is_empty() {
+        return None;
+    }
+    if let Some((_, policy)) = server
+        .agents
+        .iter()
+        .find(|(k, _)| normalize_client(k) == norm)
+    {
+        return Some(policy);
+    }
+    // Prefix token match (e.g. client "Claude Code" -> "claude-code" matches key "claude").
+    // Prefer the longest matching key.
+    server
+        .agents
+        .iter()
+        .filter_map(|(k, policy)| {
+            let nk = normalize_client(k);
+            if !nk.is_empty()
+                && norm
+                    .strip_prefix(&nk)
+                    .is_some_and(|rest| rest.starts_with('-'))
+            {
+                Some((nk.len(), policy))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, policy)| policy)
+}
+
+/// Whether `server` is enabled overall and for `client`.
+pub fn is_enabled_for_client(server: &Server, client: Option<&str>) -> bool {
+    server.is_enabled()
+        && agent_policy(server, client)
+            .and_then(|p| p.enabled)
+            .unwrap_or(true)
+}
+
 /// What happens to a call of this tool: the tool's own rule, or else its automatic
 /// kind under the gateway's mode.
 pub fn decide(mode: ConfirmMode, server: &Server, tool: &Tool) -> Decision {
@@ -80,6 +151,33 @@ pub fn decide(mode: ConfirmMode, server: &Server, tool: &Tool) -> Decision {
         Some((decision, _)) => decision,
         None => default_for(mode, tool),
     }
+}
+
+/// Like [`decide`], but honoring per-agent overrides on `server.agents`.
+pub fn decide_for_client(
+    mode: ConfirmMode,
+    server: &Server,
+    tool: &Tool,
+    client: Option<&str>,
+) -> Decision {
+    if !is_enabled_for_client(server, client) {
+        return Decision::Deny;
+    }
+    if let Some(agent) = agent_policy(server, client) {
+        if let Some((decision, _)) = ruled_lists(
+            &agent.deny,
+            &agent.confirm,
+            &agent.allow,
+            tool.name.as_ref(),
+        ) {
+            return decision;
+        }
+        if let Some((decision, _)) = ruled(server, tool.name.as_ref()) {
+            return decision;
+        }
+        return default_for(agent.mode.unwrap_or(mode), tool);
+    }
+    decide(mode, server, tool)
 }
 
 /// What a tool does without a rule of its own: reads run; writes follow the mode.
@@ -95,10 +193,19 @@ pub fn default_for(mode: ConfirmMode, tool: &Tool) -> Decision {
 /// name beats a pattern, so one tool can be set apart from `send_*`; then deny > confirm >
 /// allow.
 pub fn ruled(server: &Server, name: &str) -> Option<(Decision, bool)> {
+    ruled_lists(&server.deny, &server.confirm, &server.allow, name)
+}
+
+fn ruled_lists(
+    deny: &[String],
+    confirm: &[String],
+    allow: &[String],
+    name: &str,
+) -> Option<(Decision, bool)> {
     let lists = [
-        (Decision::Deny, &server.deny),
-        (Decision::Confirm, &server.confirm),
-        (Decision::Allow, &server.allow),
+        (Decision::Deny, deny),
+        (Decision::Confirm, confirm),
+        (Decision::Allow, allow),
     ];
     for exact in [true, false] {
         for (decision, patterns) in lists {
@@ -202,7 +309,11 @@ mod tests {
             "youtube-list-subscriptions",
             "getTasks",
         ] {
-            assert_eq!(decide(ConfirmMode::Dialog, &s, &tool(name)), Decision::Allow, "{name}");
+            assert_eq!(
+                decide(ConfirmMode::Dialog, &s, &tool(name)),
+                Decision::Allow,
+                "{name}"
+            );
         }
         for name in [
             "send_gmail_message",
@@ -213,7 +324,11 @@ mod tests {
             "modify_gmail_message_labels",
             "something_unknown",
         ] {
-            assert_eq!(decide(ConfirmMode::Dialog, &s, &tool(name)), Decision::Confirm, "{name}");
+            assert_eq!(
+                decide(ConfirmMode::Dialog, &s, &tool(name)),
+                Decision::Confirm,
+                "{name}"
+            );
         }
     }
 
@@ -257,9 +372,18 @@ mod tests {
             deny: vec!["*delete*".into()],
             ..Default::default()
         };
-        assert_eq!(decide(ConfirmMode::Dialog, &s, &tool("create_task")), Decision::Allow);
-        assert_eq!(decide(ConfirmMode::Dialog, &s, &tool("create_event")), Decision::Confirm);
-        assert_eq!(decide(ConfirmMode::Dialog, &s, &tool("bulk_delete_tasks")), Decision::Deny);
+        assert_eq!(
+            decide(ConfirmMode::Dialog, &s, &tool("create_task")),
+            Decision::Allow
+        );
+        assert_eq!(
+            decide(ConfirmMode::Dialog, &s, &tool("create_event")),
+            Decision::Confirm
+        );
+        assert_eq!(
+            decide(ConfirmMode::Dialog, &s, &tool("bulk_delete_tasks")),
+            Decision::Deny
+        );
     }
 
     #[test]
@@ -270,10 +394,22 @@ mod tests {
             confirm: vec!["send_*".into()],
             ..Default::default()
         };
-        assert_eq!(decide(ConfirmMode::Dialog, &s, &tool("delete_draft")), Decision::Allow);
-        assert_eq!(decide(ConfirmMode::Dialog, &s, &tool("delete_thread")), Decision::Deny);
-        assert_eq!(decide(ConfirmMode::Dialog, &s, &tool("send_email")), Decision::Deny);
-        assert_eq!(decide(ConfirmMode::Dialog, &s, &tool("send_reply")), Decision::Confirm);
+        assert_eq!(
+            decide(ConfirmMode::Dialog, &s, &tool("delete_draft")),
+            Decision::Allow
+        );
+        assert_eq!(
+            decide(ConfirmMode::Dialog, &s, &tool("delete_thread")),
+            Decision::Deny
+        );
+        assert_eq!(
+            decide(ConfirmMode::Dialog, &s, &tool("send_email")),
+            Decision::Deny
+        );
+        assert_eq!(
+            decide(ConfirmMode::Dialog, &s, &tool("send_reply")),
+            Decision::Confirm
+        );
         assert_eq!(ruled(&s, "delete_draft"), Some((Decision::Allow, true)));
         assert_eq!(ruled(&s, "get_thing"), None);
     }
@@ -285,5 +421,121 @@ mod tests {
         assert!(glob("ab", "ab"));
         assert!(!glob("ab", "abc"));
         assert!(!glob("a*bc*c", "abc"));
+    }
+
+    #[test]
+    fn per_agent_policy_overrides() {
+        use std::collections::BTreeMap;
+
+        let s = Server {
+            allow: vec!["create_draft".into()],
+            agents: BTreeMap::from([
+                (
+                    "claude-code".into(),
+                    AgentPolicy {
+                        enabled: Some(true),
+                        mode: Some(ConfirmMode::Dialog),
+                        allow: vec!["send_reply".into()],
+                        confirm: vec!["send_*".into()],
+                        deny: vec!["delete_*".into()],
+                    },
+                ),
+                (
+                    "claude".into(),
+                    AgentPolicy {
+                        mode: Some(ConfirmMode::Off),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "cursor".into(),
+                    AgentPolicy {
+                        enabled: Some(false),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            ..Default::default()
+        };
+
+        // Normalized matching: "Claude Code" hits "claude-code", "Claude Desktop" hits "claude".
+        assert!(is_enabled_for_client(&s, Some("Claude Code")));
+        assert!(!is_enabled_for_client(&s, Some("Cursor")));
+        assert!(is_enabled_for_client(&s, Some("codex")));
+        assert!(is_enabled_for_client(&s, None));
+
+        // Disabled agent gets Deny even for read-only tools.
+        assert_eq!(
+            decide_for_client(ConfirmMode::Off, &s, &tool("get_email"), Some("Cursor")),
+            Decision::Deny
+        );
+
+        // Agent rules take precedence over server rules and mode.
+        assert_eq!(
+            decide_for_client(
+                ConfirmMode::Deny,
+                &s,
+                &tool("send_reply"),
+                Some("Claude Code")
+            ),
+            Decision::Allow
+        );
+        assert_eq!(
+            decide_for_client(
+                ConfirmMode::Deny,
+                &s,
+                &tool("send_email"),
+                Some("Claude Code")
+            ),
+            Decision::Confirm
+        );
+        assert_eq!(
+            decide_for_client(
+                ConfirmMode::Off,
+                &s,
+                &tool("delete_draft"),
+                Some("Claude Code")
+            ),
+            Decision::Deny
+        );
+        // Falls back to server's own rules when agent doesn't specify one.
+        assert_eq!(
+            decide_for_client(
+                ConfirmMode::Deny,
+                &s,
+                &tool("create_draft"),
+                Some("Claude Code")
+            ),
+            Decision::Allow
+        );
+        // Falls back to agent.mode when neither agent nor server has a rule.
+        assert_eq!(
+            decide_for_client(
+                ConfirmMode::Deny,
+                &s,
+                &tool("archive_thread"),
+                Some("Claude Code")
+            ),
+            Decision::Confirm
+        );
+        assert_eq!(
+            decide_for_client(
+                ConfirmMode::Deny,
+                &s,
+                &tool("archive_thread"),
+                Some("Claude Desktop")
+            ),
+            Decision::Allow
+        );
+        // Unmatched client falls back to server rules + gateway mode.
+        assert_eq!(
+            decide_for_client(
+                ConfirmMode::Deny,
+                &s,
+                &tool("archive_thread"),
+                Some("codex")
+            ),
+            Decision::Deny
+        );
     }
 }

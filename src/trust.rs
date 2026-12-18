@@ -17,6 +17,8 @@ pub fn fingerprint(config: &Config, server: &Server) -> String {
     // These can change freely.
     server.enabled = None;
     server.skill = None;
+    server.identity = None;
+    server.max_response_chars = None;
     server.start_timeout_secs = None;
     server.call_timeout_secs = None;
     // Only auto-accept loosens things; read-only and ask-me are the same for this, so
@@ -26,6 +28,12 @@ pub fn fingerprint(config: &Config, server: &Server) -> String {
         ConfirmMode::Dialog | ConfirmMode::Deny => ConfirmMode::Deny,
     };
     serde_json::to_string(&(&server, confirm, &config.path)).unwrap_or_default()
+}
+
+/// Whether `server` is already approved with its current fingerprint in `vault`.
+pub fn is_approved(config: &Config, id: &str, server: &Server, vault: &Vault) -> bool {
+    let now = fingerprint(config, server);
+    vault.data.approved.get(id) == Some(&now)
 }
 
 /// Make sure the person approved this server as it is now, asking if not. Blocking.
@@ -44,7 +52,7 @@ pub fn check(config: &Config, id: &str, server: &Server, vault: &mut Vault) -> R
         Answer::Declined => bail!("the user did not approve {id}; don't try to work around it"),
         Answer::TimedOut => bail!("nobody answered the approval prompt for {id}"),
         Answer::Unavailable => bail!(
-            "{id} is new or changed and needs the user's approval; they should run `gw index {id}` in a terminal"
+            "{id} is new or changed and needs the user's approval; they can approve it via `gw auth {id}` or `gw ui`"
         ),
     }
 }
@@ -100,6 +108,7 @@ mod tests {
             "idle_minutes = 3\n[servers.a]\nurl = \"https://a.com\"\nskill = \"x\"",
             "confirm = \"dialog\"\n[servers.a]\nurl = \"https://a.com\"",
             "[servers.a]\nurl = \"https://a.com\"\nenabled = true\ncall_timeout_secs = 9",
+            "[servers.a]\nurl = \"https://a.com\"\nidentity = \"me@example.com\"\nmax_response_chars = 4096",
         ] {
             assert_eq!(print(&parse(same)), base, "{same}");
         }
@@ -109,6 +118,7 @@ mod tests {
             "[servers.a]\nurl = \"https://a.com\"\nbearer = \"secret:k\"",
             "confirm = \"off\"\n[servers.a]\nurl = \"https://a.com\"",
             "path = [\"/tmp\"]\n[servers.a]\nurl = \"https://a.com\"",
+            "[servers.a]\nurl = \"https://a.com\"\n[servers.a.agents.claude]\nallow = [\"*\"]",
         ] {
             assert_ne!(print(&parse(risky)), base, "{risky}");
         }

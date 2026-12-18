@@ -78,6 +78,9 @@ impl Env {
     }
     /// The service takes its scripted answers from the client that starts it.
     fn client_answering(&self, human: &str) -> Client {
+        self.client_named("test", human)
+    }
+    fn client_named(&self, name: &str, human: &str) -> Client {
         let mut child = gw(&self.home())
             .arg("stdio")
             .env("GW_TEST_HUMAN", human)
@@ -94,7 +97,7 @@ impl Env {
         let init = c.request(
             "initialize",
             json!({"protocolVersion": "2025-06-18", "capabilities": {},
-            "clientInfo": {"name": "test", "version": "1"}}),
+            "clientInfo": {"name": name, "version": "1"}}),
         );
         assert!(init["instructions"].as_str().unwrap().contains("ONLY"));
         c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
@@ -210,11 +213,11 @@ fn lazy_start_search_and_stop() {
     assert_eq!(
         names,
         [
-            "gw_skills",
-            "gw_skill",
             "gw_search",
+            "gw_call",
+            "gw_connect",
             "gw_describe",
-            "gw_call"
+            "gw_skill"
         ]
     );
     // The apps are named, so agents know what's there; their tools stay behind gw.
@@ -227,32 +230,37 @@ fn lazy_start_search_and_stop() {
     assert!(!listed.to_string().contains("get_info"));
     assert!(!listed.to_string().contains("delete_everything"));
     assert!(
-        listed.to_string().len() < 2500,
+        listed.to_string().len() < 3000,
         "{}",
         listed.to_string().len()
     );
 
-    let skills = c.tool("gw_skills", json!({})).unwrap();
-    assert!(skills.contains("- fake [not checked yet"), "{skills}");
+    let overview = c.tool("gw_search", json!({})).unwrap();
+    assert!(
+        overview.contains("- fake [ready (will load tools on first search)]"),
+        "{overview}"
+    );
+    assert!(!overview.contains("gw index"), "{overview}");
+    // Hidden backward-compatible alias still works.
+    assert_eq!(c.tool("gw_skills", json!({})).unwrap(), overview);
     assert_eq!(
         c.tool("gw_skill", json!({"name": "fake"})).unwrap(),
         "Be nice."
     );
-    assert!(
-        c.tool("gw_search", json!({"query": "info"}))
-            .unwrap()
-            .contains("gw index")
-    );
+    let uncached = c.tool("gw_search", json!({"query": "info"})).unwrap();
+    assert!(!uncached.contains("gw index"), "{uncached}");
     assert!(run(&env.home(), &["status"], "").contains("stopped"));
 
-    // Indexing makes tools searchable, and leaves nothing running.
+    // Indexing approves and makes tools searchable, leaving nothing running.
     assert!(run(&env.home(), &["index"], "").contains("fake: ready, 7 tools"));
     let found = c.tool("gw_search", json!({"query": "fake info"})).unwrap();
-    assert!(found.starts_with("fake.get_info: "), "{found}");
+    assert!(found.starts_with("fake.get_info(): "), "{found}");
     // Read-only: write tools and blocked tools are hidden, as if they didn't exist.
     let all = c.tool("gw_search", json!({"service": "fake"})).unwrap();
     assert!(
-        all.contains("fake.get_info") && !all.contains("send_thing") && !all.contains("delete_everything"),
+        all.contains("fake.get_info()")
+            && !all.contains("send_thing")
+            && !all.contains("delete_everything"),
         "{all}"
     );
     assert!(
@@ -261,6 +269,12 @@ fn lazy_start_search_and_stop() {
             .contains("no tool named")
     );
     assert!(run(&env.home(), &["status"], "").contains("stopped"));
+
+    // Lazy cache fill: clearing the cache on an approved server auto-loads on gw_search.
+    let _ = std::fs::remove_file(env.home().join("cache/tools.json"));
+    let lazy_found = c.tool("gw_search", json!({"query": "info"})).unwrap();
+    assert!(lazy_found.contains("fake.get_info()"), "{lazy_found}");
+    run(&env.home(), &["stop", "fake"], "");
 
     // First call starts it; concurrent clients share the same process.
     let info: Value =
@@ -277,7 +291,11 @@ fn lazy_start_search_and_stop() {
 
     // Rules hold.
     for hidden in ["fake.send_thing", "fake.delete_everything"] {
-        assert!(c.call(hidden, json!({})).unwrap_err().contains("no tool named"));
+        assert!(
+            c.call(hidden, json!({}))
+                .unwrap_err()
+                .contains("no tool named")
+        );
     }
     assert!(
         c.call("off.anything", json!({}))
@@ -324,35 +342,41 @@ fn skills_come_with_the_app_they_are_for() {
     write("brief.md", "---\ndescription: My day\n---\nBe brief.");
     assert!(run(&env.home(), &["index"], "").contains("7 tools and 1 skill(s) of its own"));
 
-    // gw_skills shows apps, their key tools, their skills (name + description), and general skills.
+    // gw_search({}) / gw_skill({}) shows apps, key tools, compact skill names, and general skills.
     let mut c = env.client();
-    let all = c.tool("gw_skills", json!({})).unwrap();
+    let all = c.tool("gw_search", json!({})).unwrap();
     assert!(
         all.contains("- fake [ready]\n") && all.contains("- brief: My day"),
         "{all}"
     );
+    assert!(all.contains("tools:") && all.contains("get_info"), "{all}");
     assert!(
-        all.contains("tools:") && all.contains("get_info"),
-        "{all}"
-    );
-    assert!(
-        all.contains("- fake/plan: Make plans.") && all.contains("- fake/tricks: Do tricks"),
+        all.contains(
+            "skills: plan, tricks (read with gw_skill) (read-only mode: write/paid tools off)"
+        ),
         "{all}"
     );
     assert!(
         !all.contains("Plan well") && !all.contains("secret"),
         "{all}"
     );
+    assert_eq!(c.tool("gw_skill", json!({})).unwrap(), all);
 
-    // Opening the app: the notes, and what its skills are for.
+    // First gw_search automatically attaches the app's notes once (no mandatory gw_skill call).
     let found = c.tool("gw_search", json!({"query": "info"})).unwrap();
-    assert!(found.contains("open with gw_skill: `fake`"), "{found}");
+    assert!(
+        found.contains("About fake:") && found.contains("Be nice."),
+        "{found}"
+    );
+    assert!(!found.contains("open with gw_skill"), "{found}");
+    let found2 = c.tool("gw_search", json!({"query": "info"})).unwrap();
+    assert!(!found2.contains("About fake:"), "{found2}");
+
+    // Opening the app explicitly still returns the notes and skill list.
     let app = c.tool("gw_skill", json!({"name": "fake"})).unwrap();
     assert!(app.starts_with("Be nice."), "{app}");
     assert!(app.contains("- fake/plan: Make plans.") && app.contains("- fake/tricks: Do tricks"));
     assert!(!app.contains("Plan well"), "{app}");
-    let found = c.tool("gw_search", json!({"query": "info"})).unwrap();
-    assert!(!found.contains("open with"), "{found}");
 
     // Reading them, and files that come with them.
     let mut read = |name: &str| c.tool("gw_skill", json!({"name": name}));
@@ -547,13 +571,21 @@ fn browser_sign_in_to_a_remote_server() {
 fn apps_that_cannot_work_say_so() {
     let env = Env::new("[servers.keyless]\ncommand = \"nope\"\nenv = { KEY = \"secret:nokey\" }\n");
     let mut c = env.client();
-    let skills = c.tool("gw_skills", json!({})).unwrap();
+    let overview = c.tool("gw_search", json!({})).unwrap();
     assert!(
-        skills.contains("- keyless [NOT READY: missing nokey: run `gw auth keyless`]"),
-        "{skills}"
+        overview.contains("- keyless [NOT READY: missing nokey: run `gw auth keyless`]"),
+        "{overview}"
     );
+    assert!(overview.contains("gw_connect"), "{overview}");
     let found = c.tool("gw_search", json!({"query": "anything"})).unwrap();
     assert!(found.contains("keyless is not ready"), "{found}");
+    let skill_resp = c.tool("gw_skill", json!({"name": "keyless"})).unwrap();
+    assert!(
+        skill_resp.contains("[NOT READY:") && skill_resp.contains("gw_connect"),
+        "{skill_resp}"
+    );
+    let status = c.tool("gw_connect", json!({"action": "status"})).unwrap();
+    assert!(status.contains("keyless: NOT READY"), "{status}");
 }
 
 /// Two accounts of one app: the agent names one by alias, or gets asked to.
@@ -595,4 +627,186 @@ fn several_accounts_of_one_app() {
     )
     .unwrap();
     assert!(c.call("gmail.get_info", json!({})).is_ok());
+}
+
+#[test]
+fn batch_search_and_parallel_batch_call() {
+    let env = Env::new("confirm = \"deny\"\n[servers.fake]\n$SERVER\n");
+    run(&env.home(), &["index"], "");
+    let mut c = env.client();
+
+    let found = c
+        .tool(
+            "gw_search",
+            json!({"queries": [{"query": "info"}, {"query": "refresh"}, {"query": "info"}]}),
+        )
+        .unwrap();
+    assert!(found.contains("fake.get_info()"), "{found}");
+    assert!(found.contains("fake.get_refresh()"), "{found}");
+    assert_eq!(found.matches("fake.get_info()").count(), 1, "{found}");
+
+    let batch_out = c
+        .tool(
+            "gw_call",
+            json!({
+                "calls": [
+                    {"tool": "fake.get_info", "args": {"n": 1}},
+                    {"tool": "fake.get_info", "args": {"n": 2}},
+                    {"tool": "fake.send_thing", "args": {}}
+                ]
+            }),
+        )
+        .unwrap();
+    let parsed: Value = serde_json::from_str(&batch_out).unwrap();
+    let results = parsed["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["ok"], true);
+    assert_eq!(results[0]["result"]["args"]["n"], 1);
+    assert_eq!(results[1]["ok"], true);
+    assert_eq!(results[1]["result"]["args"]["n"], 2);
+    assert_eq!(results[2]["ok"], false);
+
+    let audit = std::fs::read_to_string(env.home().join("audit.log")).unwrap();
+    assert_eq!(audit.matches("\"fake.get_info\"").count(), 2, "{audit}");
+    assert!(audit.contains("\"denied\""), "{audit}");
+}
+
+#[test]
+fn multi_account_app_notes_injected_once() {
+    let env = Env::new(
+        "[servers.gmail]\n$SERVER\nalias = \"personal\"\n[servers.gmail-work]\n$SERVER\nalias = \"work\"\n",
+    );
+    std::fs::write(env.home().join("skills/gmail.md"), "Use formal tone.").unwrap();
+    let mut c = env.client();
+
+    let first = c.request(
+        "tools/call",
+        json!({"name": "gw_call", "arguments": {"tool": "gmail.get_info", "account": "personal"}}),
+    );
+    let first_blocks = first["content"].as_array().unwrap();
+    assert_eq!(first_blocks.len(), 2, "{first}");
+    assert!(first.to_string().contains("Use formal tone."), "{first}");
+
+    let second = c.request(
+        "tools/call",
+        json!({"name": "gw_call", "arguments": {"tool": "gmail.get_info", "account": "work"}}),
+    );
+    let second_blocks = second["content"].as_array().unwrap();
+    assert_eq!(
+        second_blocks.len(),
+        1,
+        "notes must not be injected twice across accounts of the same app: {second}"
+    );
+}
+
+#[test]
+fn response_minification_and_truncation_budget() {
+    let env = Env::new("[servers.fake]\n$SERVER\nmax_response_chars = 350\n");
+    let mut c = env.client();
+    let payload = "a".repeat(800);
+    let out = c.call("fake.get_info", json!({"blob": payload})).unwrap();
+    assert!(out.contains("[truncated"), "{out}");
+    assert!(out.contains("/tmp/resp-"), "{out}");
+    let tmp_dir = env.home().join("tmp");
+    let files: Vec<_> = std::fs::read_dir(&tmp_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(files.len(), 1);
+    let full = std::fs::read_to_string(files[0].path()).unwrap();
+    let parsed: Value = serde_json::from_str(&full).unwrap();
+    assert_eq!(parsed["args"]["blob"], payload);
+}
+
+#[test]
+fn gw_connect_link_completes_oauth_for_remote_server() {
+    let env = Env::new("");
+    let home = env.home();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_remote.py");
+    let mut remote = Command::new("python3")
+        .arg(script)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut base = String::new();
+    BufReader::new(remote.stdout.take().unwrap())
+        .read_line(&mut base)
+        .unwrap();
+    let url = format!("{}/mcp", base.trim());
+
+    std::fs::write(
+        home.join("config.toml"),
+        format!("[servers.thing]\nurl = \"{url}\"\n"),
+    )
+    .unwrap();
+
+    let mut c = env.client();
+    let reply = c
+        .tool("gw_connect", json!({"app": "thing", "action": "connect"}))
+        .unwrap();
+    let link = reply
+        .lines()
+        .find(|l| l.starts_with("http://127.0.0.1:") && l.contains("/connect/"))
+        .unwrap_or_else(|| panic!("no connect link in: {reply}"))
+        .trim()
+        .to_owned();
+
+    // Simulate the user clicking the link in chat.
+    let curl = Command::new("curl").args(["-sL", &link]).output().unwrap();
+    let body = String::from_utf8_lossy(&curl.stdout);
+    assert!(
+        curl.status.success() && body.contains("Connected thing to gw"),
+        "{body}"
+    );
+
+    // Wait for the vault to persist the login, then call the remote tool.
+    assert!(wait_until(|| {
+        env.vault_file().windows(8).any(|w| w == b"access-1")
+    }));
+    let out = c.call("thing.get_thing", json!({})).unwrap();
+    assert!(out.starts_with("used access-"), "{out}");
+
+    remote.kill().unwrap();
+    remote.wait().unwrap();
+}
+
+#[test]
+fn per_agent_policy_overrides_in_gateway() {
+    let env = Env::new(
+        r#"confirm = "deny"
+[servers.fake]
+$SERVER
+[servers.fake.agents.test]
+allow = ["send_thing"]
+deny = ["get_ask"]
+"#,
+    );
+    run(&env.home(), &["index"], "");
+
+    // Client "test" gets send_thing allowed and get_ask denied.
+    let mut c = env.client_named("test", "yes");
+    let listed = c.tool("gw_search", json!({"service": "fake"})).unwrap();
+    assert!(listed.contains("fake.send_thing()"), "{listed}");
+    assert!(!listed.contains("fake.get_ask"), "{listed}");
+    assert!(
+        c.tool("gw_describe", json!({"tool": "fake.get_ask"}))
+            .unwrap_err()
+            .contains("no tool named")
+    );
+    assert_eq!(
+        c.call("fake.send_thing", json!({})).unwrap(),
+        "did send_thing"
+    );
+
+    // Another client ("other") gets default gateway rules: send_thing denied, get_ask visible.
+    let mut other = env.client_named("other", "yes");
+    let other_listed = other.tool("gw_search", json!({"service": "fake"})).unwrap();
+    assert!(!other_listed.contains("fake.send_thing"), "{other_listed}");
+    assert!(other_listed.contains("fake.get_ask()"), "{other_listed}");
+    assert!(
+        other
+            .call("fake.send_thing", json!({}))
+            .unwrap_err()
+            .contains("no tool named")
+    );
 }

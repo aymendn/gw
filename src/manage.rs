@@ -65,6 +65,8 @@ pub fn setup(home: &GwHome, with_agents: bool, use_when: Option<UseWhen>) -> Res
     }
     if with_agents {
         agents::run(false)?;
+    } else {
+        agents::set_auto_connect(home, false);
     }
     println!("Next: `gw add <app>`. See what there is with `gw apps`.");
     Ok(())
@@ -560,6 +562,10 @@ pub fn overview(home: &GwHome) -> Result<Overview> {
     let running = live.as_ref().map_or(&Value::Null, |v| &v["running"]);
     let vault = Vault::open(home).ok();
     let secrets = vault.as_ref().map(|v| &v.data.secrets);
+    let logins = vault.as_ref().map(|v| &v.data.logins);
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
     let service = match &live {
         Some(v) => format!("running (pid {}, {} client(s))", v["pid"], v["clients"]),
         None => "not running (starts when a client connects)".into(),
@@ -585,7 +591,7 @@ pub fn overview(home: &GwHome) -> Result<Overview> {
                 skills: has.notes.len() + has.skills.len() + has.offered.len(),
                 problem: s
                     .is_enabled()
-                    .then(|| index.problem(id, s, secrets))
+                    .then(|| index.problem_with_logins(id, s, secrets, logins, now))
                     .flatten()
                     .filter(|_| status.is_none()),
             }
@@ -614,7 +620,9 @@ pub fn notices(home: &GwHome) -> Vec<String> {
         .filter(|(id, _)| config.servers.get(*id).is_some_and(Server::is_enabled))
         .filter_map(|(id, json)| {
             let why = login::expiry_warning(json, now)?;
-            Some(format!("{id}: {why}. Run `gw auth {id}` to sign in again."))
+            Some(format!(
+                "{id}: {why}. Reconnect in `gw ui` or run `gw auth {id}`."
+            ))
         })
         .collect()
 }
@@ -628,7 +636,7 @@ pub fn status(home: &GwHome) -> Result<()> {
     for s in o.servers {
         let tools = s
             .tools
-            .map_or("not indexed".into(), |n| format!("{n} tools"));
+            .map_or("not cached yet".into(), |n| format!("{n} tools"));
         match &s.problem {
             Some(problem) => println!(
                 "  {:<20} {:<12} {tools:<14} NOT READY: {problem}",

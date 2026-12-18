@@ -92,3 +92,9 @@ Or run `gw ui` to add apps, accounts, skills, and tool rules in your browser.
 **Coming next:** Cross-agent MCP & skill manager, and response trimming for oversized MCP outputs.
 
 MIT License · macOS & Linux
+
+### Updates and data migrations
+
+Run `gw update` to install the latest GitHub release. Homebrew users can run `brew upgrade gw`. The updater verifies the release checksum and stops the running service before replacing the binary.
+
+When gw starts, it checks the data format in `GW_HOME` (normally `~/.gw`) and runs any needed migrations, regardless of how gw was installed. Before each migration, gw saves a snapshot in `backups/migration-<old>-to-<new>`; existing backups and temporary cache and run directories are excluded. Symbolic links are preserved as links. The old encrypted vault is migrated when first accessed, since it may require a recovery code.

@@ -34,25 +34,32 @@ pub fn default_of<'a>(config: &Config, accounts: &[&'a str]) -> Option<&'a str> 
     }
 }
 
-fn answers_to(config: &Config, id: &str, name: &str) -> bool {
+fn answers_to(config: &Config, id: &str, name: &str, identity: Option<&str>) -> bool {
     let server = &config.servers[id];
+    let ident = server.identity.as_deref().or(identity);
     id == name
         || server
             .alias
             .as_deref()
             .is_some_and(|a| a.eq_ignore_ascii_case(name))
+        || ident.is_some_and(|i| i.eq_ignore_ascii_case(name))
         || catalog::of(id).and_then(|a| a.account) == Some(name)
         || (name == "default" && server.default == Some(true))
 }
 
-/// `gmail` (alias `personal`, default)
-pub fn describe(config: &Config, id: &str) -> String {
+/// `gmail` (alias `work`, aymendnb@gmail.com, default)
+pub fn describe_with_identity(config: &Config, id: &str, identity: Option<&str>) -> String {
     let server = &config.servers[id];
     let mut notes = Vec::new();
     match (&server.alias, catalog::of(id).and_then(|a| a.account)) {
         (Some(alias), _) => notes.push(format!("alias `{alias}`")),
         (None, Some(label)) => notes.push(format!("account `{label}`")),
         (None, None) => {}
+    }
+    if let Some(ident) = server.identity.as_deref().or(identity)
+        && !ident.is_empty()
+    {
+        notes.push(ident.to_owned());
     }
     if server.default == Some(true) {
         notes.push("default".into());
@@ -63,16 +70,45 @@ pub fn describe(config: &Config, id: &str) -> String {
     }
 }
 
-fn list(config: &Config, accounts: &[&str]) -> String {
+/// `gmail` (alias `personal`, default)
+#[cfg(test)]
+pub fn describe(config: &Config, id: &str) -> String {
+    describe_with_identity(config, id, None)
+}
+
+fn list(config: &Config, index: Option<&crate::index::Index>, accounts: &[&str]) -> String {
     accounts
         .iter()
-        .map(|id| describe(config, id))
+        .map(|id| {
+            let ident = index.and_then(|idx| idx.identity(config, id));
+            describe_with_identity(config, id, ident)
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
 
 /// Which server `service` means, given the `account` the agent named, if any.
+#[cfg(test)]
 pub fn resolve(config: &Config, service: &str, account: Option<&str>) -> Result<String> {
+    resolve_inner(config, None, service, account)
+}
+
+/// Like [`resolve`], also recognizing cached account identities from the index.
+pub fn resolve_with_index(
+    config: &Config,
+    index: &crate::index::Index,
+    service: &str,
+    account: Option<&str>,
+) -> Result<String> {
+    resolve_inner(config, Some(index), service, account)
+}
+
+fn resolve_inner(
+    config: &Config,
+    index: Option<&crate::index::Index>,
+    service: &str,
+    account: Option<&str>,
+) -> Result<String> {
     let known = config.servers.contains_key(service);
     // `work.search_threads`, when `work` is an alias.
     if !known
@@ -90,12 +126,15 @@ pub fn resolve(config: &Config, service: &str, account: Option<&str>) -> Result<
     if let Some(want) = account {
         return accounts
             .iter()
-            .find(|id| answers_to(config, id, want))
+            .find(|id| {
+                let ident = index.and_then(|idx| idx.identity(config, id));
+                answers_to(config, id, want, ident)
+            })
             .map(|id| id.to_string())
             .ok_or_else(|| {
                 anyhow!(
                     "{app} has no account {want:?}. Its accounts: {}",
-                    list(config, &accounts)
+                    list(config, index, &accounts)
                 )
             });
     }
@@ -107,7 +146,7 @@ pub fn resolve(config: &Config, service: &str, account: Option<&str>) -> Result<
             "The user has {} {app} accounts and none is the default: {}. Unless the user already \
              said which, ask them, then call again with `account` set to its alias or id.",
             accounts.len(),
-            list(config, &accounts)
+            list(config, index, &accounts)
         );
     }
     // `gmail` when only `gmail-work` exists.
@@ -209,5 +248,36 @@ mod tests {
             .replace("alias = \"personal\"", "default = true")
             .replace("alias = \"work\"", "default = true");
         assert!(Config::parse(&both).is_err());
+    }
+
+    #[test]
+    fn describes_and_resolves_by_identity() {
+        let c = config(
+            r#"
+            [servers.gmail]
+            url = "https://gmailmcp.googleapis.com/mcp/v1"
+            alias = "work"
+            identity = "aymendnb@gmail.com"
+            default = true
+            [servers.gmail-school]
+            url = "https://gmailmcp.googleapis.com/mcp/v1"
+            "#,
+        );
+        assert_eq!(
+            describe(&c, "gmail"),
+            "`gmail` (alias `work`, aymendnb@gmail.com, default)"
+        );
+        assert_eq!(
+            describe_with_identity(&c, "gmail", Some("other@example.com")),
+            "`gmail` (alias `work`, aymendnb@gmail.com, default)"
+        );
+        assert_eq!(
+            describe_with_identity(&c, "gmail-school", Some("school@uni.edu")),
+            "`gmail-school` (account `school`, school@uni.edu)"
+        );
+        assert_eq!(
+            resolve(&c, "gmail", Some("AYMENDNB@GMAIL.COM")).unwrap(),
+            "gmail"
+        );
     }
 }

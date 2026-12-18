@@ -2,10 +2,15 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use rmcp::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ElicitRequestParams,
@@ -14,15 +19,19 @@ use rmcp::model::{
 };
 use rmcp::service::{RequestContext, RoleServer};
 use serde_json::{Value, json};
+use tokio::task::JoinSet;
 
-use crate::config::{Config, UseWhen};
-use crate::downstream::Manager;
+use crate::config::{Config, ConfirmMode, Server, UseWhen};
+use crate::downstream::{Manager, NeedsSignIn};
 use crate::home::GwHome;
 use crate::human::{self, Answer};
 use crate::index::Index;
 use crate::policy::{self, Decision};
 use crate::vault::Vault;
-use crate::{accounts, audit, catalog, skills};
+use crate::{accounts, audit, catalog, login, skills, trust};
+
+const MAX_BATCH_CALLS: usize = 50;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// A tool that is blocked, reported to agents as missing.
 #[derive(Debug)]
@@ -36,9 +45,20 @@ impl std::fmt::Display for Hidden {
 
 impl std::error::Error for Hidden {}
 
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// The person's apps in a few words: `Gmail (work, school), Notion`. Agents see this
 /// before they call anything, so it stays short: no tools, no skills.
+#[cfg(test)]
 pub(crate) fn apps_line(config: &Config) -> String {
+    apps_line_with_index(config, None)
+}
+
+pub(crate) fn apps_line_with_index(config: &Config, index: Option<&Index>) -> String {
     let mut shown: Vec<&str> = Vec::new();
     let mut out: Vec<String> = Vec::new();
     for (id, _) in config.enabled() {
@@ -49,61 +69,108 @@ pub(crate) fn apps_line(config: &Config) -> String {
         shown.push(app);
         let title = catalog::of(id).map_or(app.to_owned(), |a| a.app.title.clone());
         let list = accounts::of(config, app);
+        let ident_of = |acc: &str| {
+            index
+                .and_then(|idx| idx.identity(config, acc))
+                .or_else(|| config.servers[acc].identity.as_deref())
+                .filter(|s| !s.is_empty())
+        };
         if list.len() < 2 {
-            out.push(title);
+            match ident_of(id) {
+                Some(ident) => out.push(format!("{title} ({ident})")),
+                None => out.push(title),
+            }
             continue;
         }
-        let names: Vec<&str> = list
+        let names: Vec<String> = list
             .iter()
-            .map(|a| config.servers[*a].alias.as_deref().unwrap_or(a))
+            .map(|a| {
+                let label = config.servers[*a].alias.as_deref().unwrap_or(a);
+                match ident_of(a) {
+                    Some(ident) => format!("{label}: {ident}"),
+                    None => label.to_owned(),
+                }
+            })
             .collect();
         out.push(format!("{title} ({})", names.join(", ")));
     }
-    match out.is_empty() {
-        true => "none connected yet".into(),
-        false => out.join(", "),
+    if out.is_empty() {
+        "none connected yet".into()
+    } else if out.len() <= 10 {
+        out.join(", ")
+    } else {
+        format!(
+            "{} (+{} more via gw_search)",
+            out[..8].join(", "),
+            out.len() - 8
+        )
     }
 }
 
-/// Up to a handful of key tool names for an app, so `gw_skills` gives an immediate
+pub(crate) fn apps_line_for_home(home: &GwHome, config: &Config) -> String {
+    let index = Index::load(home);
+    apps_line_with_index(config, Some(&index))
+}
+
+/// Up to a handful of key tool names for an app, so overviews give an immediate
 /// sense of what the app can do without dumping full schemas.
-fn top_tools_line(config: &Config, index: &Index, accounts: &[&str]) -> Option<String> {
+fn top_tools_line(
+    config: &Config,
+    index: &Index,
+    accounts: &[&str],
+    client: Option<&str>,
+) -> Option<String> {
     const LIMIT: usize = 6;
+    const NOISY: &[&str] = &["brain", "chat", "admin", "debug", "telemetry", "audit"];
+    const COMMON: &[&str] = &[
+        "search", "list", "get", "read", "find", "fetch", "create", "send", "add", "update", "post",
+    ];
     let (id, tools) = accounts
         .iter()
         .find_map(|id| index.servers.get(*id).map(|t| (*id, t)))?;
     let server = config.servers.get(id)?;
-    let mut usable: Vec<(u8, usize, &str)> = tools
+    let featured = catalog::of(id)
+        .map(|a| a.app.featured_tools.as_slice())
+        .unwrap_or(&[]);
+    let mut usable: Vec<(u8, usize, usize, &str)> = tools
         .iter()
         .enumerate()
         .filter_map(|(i, tool)| {
-            let decision = policy::decide(config.confirm, server, tool);
+            let decision = policy::decide_for_client(config.confirm, server, tool, client);
             if decision == Decision::Deny {
                 return None;
             }
+            if let Some(pos) = featured.iter().position(|f| f == tool.name.as_ref()) {
+                return Some((0, pos, i, tool.name.as_ref()));
+            }
             let lower = tool.name.to_ascii_lowercase();
-            let common = [
-                "search", "list", "get", "read", "find", "fetch", "create", "send", "add",
-                "update", "post",
-            ]
-            .iter()
-            .any(|v| lower.contains(v));
-            let rank = match (decision, common) {
-                (Decision::Allow, true) => 0,
-                (Decision::Allow, false) => 1,
-                (Decision::Confirm, true) => 2,
-                (Decision::Confirm, false) => 3,
-                (Decision::Deny, _) => unreachable!(),
+            let words = policy::words(tool.name.as_ref());
+            let noisy = NOISY
+                .iter()
+                .any(|w| words.iter().any(|tw| tw == w) || lower.contains(w));
+            let common = COMMON.iter().any(|v| lower.contains(v));
+            let rank = match (noisy, decision, common) {
+                (false, Decision::Allow, true) => 1,
+                (false, Decision::Allow, false) => 2,
+                (false, Decision::Confirm, true) => 3,
+                (false, Decision::Confirm, false) => 4,
+                (true, Decision::Allow, _) => 5,
+                (true, Decision::Confirm, _) => 6,
+                (_, Decision::Deny, _) => unreachable!(),
             };
-            Some((rank, i, tool.name.as_ref()))
+            Some((rank, 0, i, tool.name.as_ref()))
         })
         .collect();
     if usable.is_empty() {
         return None;
     }
-    usable.sort_by_key(|&(rank, idx, _)| (rank, idx));
+    usable.sort_by_key(|&(rank, feat, idx, _)| (rank, feat, idx));
     let total = usable.len();
-    let names: Vec<&str> = usable.into_iter().take(LIMIT).map(|(_, _, n)| n).collect();
+    let names: Vec<&str> = usable
+        .into_iter()
+        .take(LIMIT)
+        .map(|(_, _, _, n)| n)
+        .collect();
     let mut line = names.join(", ");
     if total > LIMIT {
         line.push_str(&format!(" (+{} more via gw_search)", total - LIMIT));
@@ -111,10 +178,21 @@ fn top_tools_line(config: &Config, index: &Index, accounts: &[&str]) -> Option<S
     Some(line)
 }
 
+#[cfg(test)]
 fn instructions(config: &Config) -> String {
-    let apps = apps_line(config);
-    let how = "gw_skill opens an app (the user's notes and its skills), then gw_search and \
-gw_call. To add or fix an app, run `gw guide` in a shell.";
+    instructions_with_apps(config, &apps_line(config))
+}
+
+fn instructions_for_home(home: &GwHome, config: &Config) -> String {
+    instructions_with_apps(config, &apps_line_for_home(home, config))
+}
+
+fn instructions_with_apps(config: &Config, apps: &str) -> String {
+    let how = "Start with `gw_search` (empty args lists apps/skills; pass `query`/`service` or \
+batch `queries` to find tools with inline argument signatures, accounts, auth status, and app \
+notes), then run tools with `gw_call` (single or parallel `calls`). Use `gw_connect` for auth \
+status or a clickable sign-in link in chat, `gw_describe` for full schemas of complex tools, and \
+`gw_skill` to read playbooks (`notion/meeting-prep`).";
     match config.use_when {
         UseWhen::Asked => format!(
             "gw is the user's private gateway to their apps: {apps}. Use its tools ONLY when the \
@@ -128,15 +206,273 @@ of them: {how}"
     }
 }
 
+/// Format a compact inline parameter signature for `gw_search`, returning `(sig, needs_describe)`.
+fn compact_signature(tool: &Tool) -> (String, bool) {
+    let Some(props) = tool
+        .input_schema
+        .get("properties")
+        .and_then(Value::as_object)
+    else {
+        return ("()".to_owned(), false);
+    };
+    if props.is_empty() {
+        return ("()".to_owned(), false);
+    }
+    let required: HashSet<&str> = tool
+        .input_schema
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+
+    let mut req_params = Vec::new();
+    let mut opt_params = Vec::new();
+    let mut any_complex = false;
+
+    for (name, schema) in props {
+        let (ty, complex) = param_type(schema);
+        if complex {
+            any_complex = true;
+        }
+        let is_req = required.contains(name.as_str());
+        let formatted = if is_req {
+            format!("{name}: {ty}")
+        } else {
+            format!("{name}?: {ty}")
+        };
+        if is_req {
+            req_params.push(formatted);
+        } else {
+            opt_params.push(formatted);
+        }
+    }
+
+    let total = props.len();
+    if total <= 6 && !any_complex {
+        req_params.extend(opt_params);
+        return (format!("({})", req_params.join(", ")), false);
+    }
+
+    let mut shown = Vec::new();
+    let max_show = req_params.len().clamp(4, 6);
+    for p in req_params.into_iter().chain(opt_params) {
+        if shown.len() >= max_show {
+            break;
+        }
+        shown.push(p);
+    }
+    let omitted = total.saturating_sub(shown.len());
+    if omitted > 0 {
+        shown.push(format!("... (+{omitted} more; use gw_describe)"));
+        (format!("({})", shown.join(", ")), true)
+    } else {
+        (format!("({}; use gw_describe)", shown.join(", ")), true)
+    }
+}
+
+fn param_type(schema: &Value) -> (String, bool) {
+    if let Some(t) = schema.get("type") {
+        match t {
+            Value::String(s) => return single_type(s, schema),
+            Value::Array(arr) => {
+                if let Some(s) = arr.iter().filter_map(Value::as_str).find(|s| *s != "null") {
+                    return single_type(s, schema);
+                }
+            }
+            _ => {}
+        }
+    }
+    if schema.get("properties").is_some() {
+        return ("object".to_owned(), true);
+    }
+    if schema.get("anyOf").is_some() || schema.get("oneOf").is_some() {
+        return ("any".to_owned(), true);
+    }
+    ("any".to_owned(), false)
+}
+
+fn single_type(s: &str, schema: &Value) -> (String, bool) {
+    match s {
+        "string" | "integer" | "number" | "boolean" => (s.to_owned(), false),
+        "object" => ("object".to_owned(), true),
+        "array" => match schema.get("items") {
+            Some(items) => {
+                let (inner, complex) = param_type(items);
+                if inner == "object" || complex {
+                    ("object[]".to_owned(), true)
+                } else {
+                    (format!("{inner}[]"), false)
+                }
+            }
+            None => ("array".to_owned(), false),
+        },
+        other => (other.to_owned(), false),
+    }
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn save_truncated_response(home: &GwHome, full: &str) -> Result<PathBuf> {
+    let dir = home.root().join("tmp");
+    if !dir.exists() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+    }
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("resp-{millis}-{pid}-{seq}.txt"));
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)?;
+    file.write_all(full.as_bytes())?;
+    Ok(path)
+}
+
+/// Minify JSON losslessly and enforce `limit` characters, saving full output to `home/tmp` when truncated.
+fn compact_and_budget(home: &GwHome, text: &str, limit: usize) -> String {
+    let parsed = serde_json::from_str::<Value>(text).ok();
+    let compact = match &parsed {
+        Some(val) => serde_json::to_string(val).unwrap_or_else(|_| text.to_owned()),
+        None => text.to_owned(),
+    };
+    if limit == 0 || compact.len() <= limit {
+        return compact;
+    }
+    let orig_len = compact.len();
+    let saved = save_truncated_response(home, &compact)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "(could not save full output)".to_owned());
+
+    let budget = limit.saturating_sub(300).max(64);
+    if let Some(val) = parsed
+        && let Some((truncated, kept, total)) = truncate_json_collection(&val, budget)
+    {
+        return format!(
+            "{truncated}\n[truncated: showing {kept} of {total} items ({orig_len} chars total). \
+             Pass a smaller limit/narrower query, or read full output at {saved}]"
+        );
+    }
+
+    let head_len = floor_char_boundary(&compact, (budget * 70) / 100);
+    let tail_want = (budget * 25) / 100;
+    let tail_start = ceil_char_boundary(&compact, compact.len().saturating_sub(tail_want));
+    if head_len < tail_start {
+        format!(
+            "{}\n...\n{}\n[truncated from {orig_len} chars; full output saved to {saved}]",
+            &compact[..head_len],
+            &compact[tail_start..]
+        )
+    } else {
+        let cut = floor_char_boundary(&compact, budget);
+        format!(
+            "{}\n[truncated from {orig_len} chars; full output saved to {saved}]",
+            &compact[..cut]
+        )
+    }
+}
+
+fn truncate_json_collection(val: &Value, budget: usize) -> Option<(String, usize, usize)> {
+    match val {
+        Value::Array(items) if !items.is_empty() => {
+            let (kept_items, kept) = take_items_under_budget(items, budget, 2);
+            let out = serde_json::to_string(&Value::Array(kept_items)).ok()?;
+            Some((out, kept, items.len()))
+        }
+        Value::Object(map) => {
+            // Look for a single dominant array field (e.g. files, messages, results, items).
+            let mut best_key: Option<(&String, &Vec<Value>, usize)> = None;
+            for (k, v) in map {
+                if let Value::Array(arr) = v
+                    && !arr.is_empty()
+                {
+                    let size = serde_json::to_string(arr).map_or(0, |s| s.len());
+                    if best_key.is_none_or(|(_, _, prev)| size > prev) {
+                        best_key = Some((k, arr, size));
+                    }
+                }
+            }
+            let (key, items, arr_size) = best_key?;
+            let total_size = serde_json::to_string(val).map_or(0, |s| s.len());
+            if arr_size * 2 < total_size {
+                return None;
+            }
+            let mut shell = map.clone();
+            shell.insert(key.clone(), Value::Array(Vec::new()));
+            let overhead = serde_json::to_string(&Value::Object(shell)).ok()?.len();
+            if overhead >= budget {
+                return None;
+            }
+            let (kept_items, kept) = take_items_under_budget(items, budget, overhead);
+            let mut out_map = map.clone();
+            out_map.insert(key.clone(), Value::Array(kept_items));
+            let out = serde_json::to_string(&Value::Object(out_map)).ok()?;
+            Some((out, kept, items.len()))
+        }
+        _ => None,
+    }
+}
+
+fn take_items_under_budget(items: &[Value], budget: usize, overhead: usize) -> (Vec<Value>, usize) {
+    let mut kept = Vec::new();
+    let mut used = overhead;
+    for item in items {
+        let len = serde_json::to_string(item).map_or(usize::MAX, |s| s.len());
+        let sep = if kept.is_empty() { 0 } else { 1 };
+        if used.saturating_add(sep).saturating_add(len) > budget {
+            break;
+        }
+        used += sep + len;
+        kept.push(item.clone());
+    }
+    let count = kept.len();
+    (kept, count)
+}
+
 #[derive(Clone)]
 pub struct Gateway {
     home: GwHome,
     pub manager: Arc<Manager>,
-    /// Apps whose notes this client has been given.
+    /// App names (not server IDs) whose notes this client has been given.
     introduced: Arc<Mutex<HashSet<String>>>,
 }
 
+#[cfg(test)]
 fn tools(config: &Config) -> Vec<Tool> {
+    tools_with_apps(config, &apps_line(config))
+}
+
+fn tools_for_home(home: &GwHome, config: &Config) -> Vec<Tool> {
+    tools_with_apps(config, &apps_line_for_home(home, config))
+}
+
+fn tools_with_apps(config: &Config, apps: &str) -> Vec<Tool> {
     let tool =
         |name: &'static str, description: Cow<'static, str>, schema: Value, read_only: bool| {
             let Value::Object(schema) = schema else {
@@ -147,59 +483,75 @@ fn tools(config: &Config) -> Vec<Tool> {
             t
         };
     let text = json!({"type": "string"});
-    let account = json!({"type": "string", "description": "Which account, when the app has several: its alias or id. Leave out for the default."});
-    let apps = apps_line(config);
-    let skills = match config.use_when {
-        UseWhen::Asked => {
-            format!("Only when the user asks for gw. Lists their apps ({apps}) and general skills.")
-        }
+    let search_desc = match config.use_when {
+        UseWhen::Asked => format!(
+            "Only when asked for gw. Find tools across ({apps}). Empty args lists apps & readiness; pass query/service or batch queries for inline param signatures."
+        ),
         UseWhen::Relevant => format!(
-            "Lists the user's apps ({apps}) and general skills. Start here when a request needs one."
+            "Find tools across ({apps}). Empty args lists apps & readiness; pass query/service or batch queries for inline param signatures."
         ),
     };
     vec![
         tool(
-            "gw_skills",
-            skills.into(),
-            json!({"type": "object", "properties": {}}),
-            true,
-        ),
-        tool(
-            "gw_skill",
-            "Open an app (`notion`) before using it: the user's notes and its skills. Or read a skill (`notion/meeting-prep`).".into(),
-            json!({"type": "object", "properties": {"name": text}, "required": ["name"]}),
-            true,
-        ),
-        tool(
             "gw_search",
-            "Find tools by keywords. Returns ids like `service.tool`. With only `service`, lists its tools.".into(),
-            json!({"type": "object", "properties": {"query": text, "service": text}}),
-            true,
-        ),
-        tool(
-            "gw_describe",
-            "Get a tool's description and argument schema.".into(),
-            json!({"type": "object", "properties": {"tool": text, "account": account}, "required": ["tool"]}),
+            search_desc.into(),
+            json!({"type": "object", "properties": {
+                "query": text,
+                "service": text,
+                "queries": {"type": "array", "items": {"type": "object", "properties": {"query": text, "service": text}}}
+            }}),
             true,
         ),
         tool(
             "gw_call",
-            "Call a tool. The user may be asked to approve it on screen; if they decline, stop.".into(),
+            "Call a tool (`service.tool`), or run several in parallel with `calls: [{tool, account?, args?}]`. Writes may ask the user to approve; if declined, stop.".into(),
             json!({"type": "object", "properties": {
-                "tool": {"type": "string", "description": "service.tool"},
-                "account": account,
-                "args": {"type": "object"}
-            }, "required": ["tool"]}),
+                "tool": text,
+                "account": text,
+                "args": {"type": "object"},
+                "calls": {"type": "array", "items": {"type": "object", "properties": {
+                    "tool": text,
+                    "account": text,
+                    "args": {"type": "object"}
+                }, "required": ["tool"]}}
+            }}),
             false,
+        ),
+        tool(
+            "gw_connect",
+            "Check connection/auth status or get a clickable sign-in link for an app that needs signing in or reconnecting.".into(),
+            json!({"type": "object", "properties": {
+                "app": text,
+                "account": text,
+                "action": {"type": "string", "enum": ["status", "connect"]}
+            }}),
+            false,
+        ),
+        tool(
+            "gw_describe",
+            "Get full argument schema for one tool (`tool`) or several (`tools`). Only needed when gw_search omits full details.".into(),
+            json!({"type": "object", "properties": {
+                "tool": text,
+                "tools": {"type": "array", "items": text},
+                "account": text
+            }}),
+            true,
+        ),
+        tool(
+            "gw_skill",
+            "Read a skill/playbook (`notion/meeting-prep`) or an app's notes (`notion`). Omit `name` to list apps and skills.".into(),
+            json!({"type": "object", "properties": {"name": text}}),
+            true,
         ),
     ]
 }
 
 impl ServerHandler for Gateway {
     fn get_info(&self) -> ServerConfig {
+        let config = Config::load(&self.home).unwrap_or_default();
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("gw", env!("CARGO_PKG_VERSION")))
-            .with_instructions(instructions(&Config::load(&self.home).unwrap_or_default()))
+            .with_instructions(instructions_for_home(&self.home, &config))
     }
 
     async fn list_tools(
@@ -208,7 +560,9 @@ impl ServerHandler for Gateway {
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         let config = Config::load(&self.home).unwrap_or_default();
-        Ok(ListToolsResult::with_all_items(tools(&config)))
+        Ok(ListToolsResult::with_all_items(tools_for_home(
+            &self.home, &config,
+        )))
     }
 
     async fn call_tool(
@@ -231,6 +585,16 @@ fn string<'a>(args: &'a JsonObject, key: &str) -> Option<&'a str> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+fn parse_args_obj(v: Option<&Value>) -> Result<JsonObject> {
+    match v {
+        None | Some(Value::Null) => Ok(JsonObject::new()),
+        Some(Value::Object(o)) => Ok(o.clone()),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(JsonObject::new()),
+        Some(Value::String(s)) => serde_json::from_str(s).context("`args` must be a JSON object"),
+        Some(_) => bail!("`args` must be an object"),
+    }
 }
 
 fn text(s: impl Into<String>) -> CallToolResult {
@@ -268,6 +632,17 @@ async fn ask(question: String, context: &RequestContext<RoleServer>) -> Answer {
     }
 }
 
+struct SearchQuery {
+    query: Option<String>,
+    service: Option<String>,
+}
+
+struct BatchItem {
+    tool_id: String,
+    account: Option<String>,
+    args: JsonObject,
+}
+
 impl Gateway {
     async fn dispatch(
         &self,
@@ -280,24 +655,51 @@ impl Gateway {
         let config = Config::load(&self.home)?;
         let need = |key: &str| string(args, key).with_context(|| format!("`{key}` is required"));
         match name {
-            "gw_skills" => Ok(text(self.overview(&config))),
-            "gw_skill" => Ok(text(self.skill(&config, need("name")?).await?)),
-            "gw_search" => self.search(&config, string(args, "query"), string(args, "service")),
-            "gw_describe" => {
-                self.describe(&config, need("tool")?, string(args, "account"))
-                    .await
+            "gw_skills" => Ok(text(self.overview(&config, Some(client)))),
+            "gw_skill" => match string(args, "name") {
+                None => Ok(text(self.overview(&config, Some(client)))),
+                Some(target) => Ok(text(self.skill(&config, target, Some(client)).await?)),
+            },
+            "gw_search" => self.search(&config, args, client).await,
+            "gw_connect" => {
+                self.connect(
+                    &config,
+                    string(args, "app"),
+                    string(args, "account"),
+                    string(args, "action"),
+                    client,
+                )
+                .await
             }
+            "gw_describe" => self.describe(&config, args, client).await,
             "gw_call" => {
-                // Some models send the object as a JSON string.
-                let call_args = match args.get("args") {
-                    None | Some(Value::Null) => JsonObject::new(),
-                    Some(Value::Object(o)) => o.clone(),
-                    Some(Value::String(s)) if s.trim().is_empty() => JsonObject::new(),
-                    Some(Value::String(s)) => {
-                        serde_json::from_str(s).context("`args` must be a JSON object")?
+                if let Some(calls_val) = args.get("calls").filter(|v| !v.is_null()) {
+                    let arr = calls_val.as_array().context("`calls` must be an array")?;
+                    ensure!(!arr.is_empty(), "`calls` must not be empty");
+                    ensure!(
+                        arr.len() <= MAX_BATCH_CALLS,
+                        "at most {MAX_BATCH_CALLS} calls per batch"
+                    );
+                    let mut items = Vec::with_capacity(arr.len());
+                    for (i, item) in arr.iter().enumerate() {
+                        let obj = item
+                            .as_object()
+                            .with_context(|| format!("`calls[{i}]` must be an object"))?;
+                        let tool_id = string(obj, "tool")
+                            .with_context(|| format!("`calls[{i}].tool` is required"))?
+                            .to_owned();
+                        let account = string(obj, "account").map(str::to_owned);
+                        let call_args = parse_args_obj(obj.get("args"))
+                            .with_context(|| format!("in `calls[{i}]`"))?;
+                        items.push(BatchItem {
+                            tool_id,
+                            account,
+                            args: call_args,
+                        });
                     }
-                    Some(_) => bail!("`args` must be an object"),
-                };
+                    return self.call_batch(&config, items, client, context).await;
+                }
+                let call_args = parse_args_obj(args.get("args"))?;
                 let account = string(args, "account");
                 self.call(&config, need("tool")?, account, call_args, client, context)
                     .await
@@ -323,80 +725,142 @@ impl Gateway {
     fn problems(&self, config: &Config, index: &Index) -> BTreeMap<String, String> {
         let vault = Vault::open(&self.home).ok();
         let secrets = vault.as_ref().map(|v| &v.data.secrets);
+        let logins = vault.as_ref().map(|v| &v.data.logins);
+        let now = unix_now();
         config
             .enabled()
-            .filter_map(|(id, server)| Some((id.clone(), index.problem(id, server, secrets)?)))
+            .filter_map(|(id, server)| {
+                Some((
+                    id.clone(),
+                    index.problem_with_logins(id, server, secrets, logins, now)?,
+                ))
+            })
             .collect()
     }
 
-    fn overview(&self, config: &Config) -> String {
+    fn has_denied_writes(
+        config: &Config,
+        index: &Index,
+        accounts: &[&str],
+        client: Option<&str>,
+    ) -> bool {
+        if config.confirm != ConfirmMode::Deny {
+            return false;
+        }
+        let Some((id, tools)) = accounts
+            .iter()
+            .find_map(|id| index.servers.get(*id).map(|t| (*id, t)))
+        else {
+            return false;
+        };
+        let Some(server) = config.servers.get(id) else {
+            return false;
+        };
+        tools.iter().any(|tool| {
+            policy::automatic(tool) == Decision::Confirm
+                && policy::decide_for_client(config.confirm, server, tool, client) == Decision::Deny
+        })
+    }
+
+    fn overview(&self, config: &Config, client: Option<&str>) -> String {
         let index = Index::load(&self.home);
         let (app_skills, general) = skills::overview(&self.home, config, &index);
         let problems = self.problems(config, &index);
-        let mut out = String::from("Apps (open one with gw_skill before using it):\n");
+        let mut out = String::from("Apps (find tools with gw_search):\n");
         let status = |id: &str| match problems.get(id) {
             Some(problem) => format!(" [NOT READY: {problem}]"),
             None if !index.servers.contains_key(id) => {
-                format!(" [not checked yet; `gw index {id}` makes its tools searchable]")
+                " [ready (will load tools on first search)]".into()
             }
             None => " [ready]".into(),
         };
         let mut shown: Vec<&str> = Vec::new();
         let mut several = false;
-        for (id, _) in config.enabled() {
+        let mut any_enabled = false;
+        let mut any_not_ready = false;
+        for (id, server) in config.enabled() {
+            if !policy::is_enabled_for_client(server, client) {
+                continue;
+            }
+            any_enabled = true;
             let app = accounts::app_of(id);
             if shown.contains(&app) {
                 continue;
             }
             shown.push(app);
             let about = catalog::of(id).map_or(String::new(), |a| format!(": {}", a.app.about));
-            let list = accounts::of(config, app);
+            let list: Vec<&str> = accounts::of(config, app)
+                .into_iter()
+                .filter(|acc| policy::is_enabled_for_client(&config.servers[*acc], client))
+                .collect();
+            for acc in &list {
+                if problems.contains_key(*acc) {
+                    any_not_ready = true;
+                }
+            }
             if list.len() < 2 {
-                out.push_str(&format!("- {id}{about}{}\n", status(id)));
+                let ident = index
+                    .identity(config, id)
+                    .filter(|s| !s.is_empty())
+                    .map(|i| format!(" ({i})"))
+                    .unwrap_or_default();
+                out.push_str(&format!("- {id}{ident}{about}{}\n", status(id)));
             } else {
                 several = true;
                 out.push_str(&format!("- {app}{about}. Accounts:\n"));
                 for account in &list {
-                    let line = accounts::describe(config, account);
+                    let line = accounts::describe_with_identity(
+                        config,
+                        account,
+                        index.identity(config, account),
+                    );
                     out.push_str(&format!("  - {line}{}\n", status(account)));
                 }
             }
-            if let Some(tools_line) = top_tools_line(config, &index, &list) {
+            if let Some(tools_line) = top_tools_line(config, &index, &list, client) {
                 out.push_str(&format!("  tools: {tools_line}\n"));
             }
-            let skill_group = app_skills
-                .iter()
-                .find(|a| a.name == app || a.name == *id);
+            let skill_group = app_skills.iter().find(|a| a.name == app || a.name == *id);
             if let Some(group) = skill_group {
-                let mut entries: Vec<String> = Vec::new();
-                for skill in &group.skills {
-                    entries.push(format!("  - {}: {}", skill.name, skill.description()));
-                }
-                for (name, description) in &group.offered {
-                    entries.push(format!("  - {name}: {description}"));
-                }
-                if !entries.is_empty() {
-                    out.push_str("  skills:\n");
-                    for entry in entries {
-                        out.push_str(&entry);
-                        out.push('\n');
-                    }
+                let short_skill = |full: &str| -> String {
+                    full.strip_prefix(&format!("{app}/"))
+                        .or_else(|| full.strip_prefix(&format!("{id}/")))
+                        .unwrap_or(full)
+                        .to_owned()
+                };
+                let mut names: Vec<String> = group
+                    .skills
+                    .iter()
+                    .map(|s| short_skill(&s.name))
+                    .chain(group.offered.iter().map(|(n, _)| short_skill(n)))
+                    .collect();
+                names.dedup();
+                if !names.is_empty() {
+                    let ro_note = if Self::has_denied_writes(config, &index, &list, client) {
+                        " (read-only mode: write/paid tools off)"
+                    } else {
+                        ""
+                    };
+                    out.push_str(&format!(
+                        "  skills: {} (read with gw_skill){ro_note}\n",
+                        names.join(", ")
+                    ));
                 }
             }
         }
         if several {
             out.push_str(
-                "For an app with several accounts, call `app.tool` with `account` set to the one the user means (by alias); \
+                "For an app with several accounts, call `app.tool` with `account` set to the one the user means (by alias or email); \
                  leave it out to use the default. With no default and nothing said, ask the user which account. \
                  Say which account you used.\n",
             );
         }
-        if config.enabled().next().is_none() {
+        if !any_enabled {
             out.push_str("(none set up yet)\n");
         }
-        if !problems.is_empty() {
+        if any_not_ready {
             out.push_str(
-                "Tell the user which apps aren't ready and the command that fixes each; don't call them until it's run.\n",
+                "Call gw_connect(app=\"<app>\") to get a clickable sign-in link for the user.\n",
             );
         }
         let mut general = general.iter().filter(|s| s.app().is_none()).peekable();
@@ -411,7 +875,8 @@ impl Gateway {
 
     /// An app's notes in full, and what skills it has. `None` if there's nothing to say.
     fn introduction(&self, config: &Config, id: &str) -> Option<String> {
-        let app = skills::for_server(&self.home, config, &Index::load(&self.home), id);
+        let index = Index::load(&self.home);
+        let app = skills::for_server(&self.home, config, &index, id);
         let mut out = Vec::new();
         for note in app.notes {
             out.extend(note.body().ok().filter(|b| !b.is_empty()));
@@ -432,7 +897,10 @@ impl Gateway {
         let app = accounts::app_of(id);
         let list = accounts::of(config, app);
         if list.len() > 1 {
-            let names: Vec<String> = list.iter().map(|a| accounts::describe(config, a)).collect();
+            let names: Vec<String> = list
+                .iter()
+                .map(|a| accounts::describe_with_identity(config, a, index.identity(config, a)))
+                .collect();
             let default = match accounts::default_of(config, &list) {
                 Some(d) => format!("Without `account`, `{d}` is used."),
                 None => "There is no default: unless the user said which, ask them.".into(),
@@ -448,16 +916,21 @@ impl Gateway {
 
     /// The introduction, the first time this client touches the app.
     fn introduce(&self, config: &Config, id: &str) -> Option<ContentBlock> {
-        let first = self.introduced.lock().unwrap().insert(id.to_owned());
+        let app = accounts::app_of(id);
+        let first = self.introduced.lock().unwrap().insert(app.to_owned());
         let text = first.then(|| self.introduction(config, id)).flatten()?;
         Some(ContentBlock::text(format!(
-            "About {id}, from the user:\n\n{text}"
+            "About {app}, from the user:\n\n{text}"
         )))
     }
 
     /// Open an app, or read a skill or one of its files.
-    async fn skill(&self, config: &Config, name: &str) -> Result<String> {
-        let servers: Vec<&str> = config.enabled().map(|(id, _)| id.as_str()).collect();
+    async fn skill(&self, config: &Config, name: &str, client: Option<&str>) -> Result<String> {
+        let servers: Vec<&str> = config
+            .enabled()
+            .filter(|(_, s)| policy::is_enabled_for_client(s, client))
+            .map(|(id, _)| id.as_str())
+            .collect();
         // `gmail` also opens `gmail-work`, if that's the only one.
         let goes_by = |id: &&str| skills::names_for(config, id).iter().any(|n| n == name);
         let app = servers.iter().find(|id| **id == name);
@@ -470,7 +943,17 @@ impl Gateway {
         };
         let app = app.or_else(|| servers.iter().find(by_alias));
         if let Some(&id) = app {
-            self.introduced.lock().unwrap().insert(id.to_owned());
+            self.introduced
+                .lock()
+                .unwrap()
+                .insert(accounts::app_of(id).to_owned());
+            let index = Index::load(&self.home);
+            let problems = self.problems(config, &index);
+            if let Some(problem) = problems.get(id) {
+                return Ok(format!(
+                    "[NOT READY: {problem}] — call gw_connect(app=\"{id}\") to reconnect."
+                ));
+            }
             return Ok(self.introduction(config, id).unwrap_or_else(|| {
                 format!("No notes or skills for {id}. Find its tools with gw_search.")
             }));
@@ -481,7 +964,8 @@ impl Gateway {
         // One that the app itself offers.
         let mut parts = name.splitn(3, '/');
         if let (Some(id), Some(skill)) = (parts.next(), parts.next())
-            && config.server(id).is_ok()
+            && let Ok(server) = config.server(id)
+            && policy::is_enabled_for_client(server, client)
             && let offered = Index::load(&self.home).skills.remove(id)
             && let Some(found) = offered.into_iter().flatten().find(|s| s.name == skill)
         {
@@ -493,85 +977,374 @@ impl Gateway {
                 None => text + &skills::footer(name, Some(id), &files),
             });
         }
-        bail!("no app or skill named {name} (see gw_skills)")
+        bail!("no app or skill named {name} (call gw_skill with no args to list apps and skills)")
     }
 
-    fn search(
+    async fn create_connect_link(
         &self,
         config: &Config,
-        query: Option<&str>,
-        service: Option<&str>,
+        id: &str,
+    ) -> Result<login::PendingConnect> {
+        let server = config.server(id)?;
+        let oauth_app = match server.oauth.as_ref().and_then(|o| o.client.as_deref()) {
+            Some(reference) => {
+                let home = self.home.clone();
+                let reference = reference.to_owned();
+                let resolved = tokio::task::spawn_blocking(move || -> Result<String> {
+                    let vault = Vault::open(&home)?;
+                    crate::config::resolve(&reference, &vault.data.secrets)
+                })
+                .await??;
+                Some(login::App::parse(&resolved)?)
+            }
+            None => None,
+        };
+        login::start_connect_link(&self.home, id, server, oauth_app).await
+    }
+
+    async fn connect_link_response(&self, config: &Config, id: &str) -> Result<String> {
+        let link = self.create_connect_link(config, id).await?;
+        let mins = (link.expires_in_secs / 60).max(1);
+        Ok(format!(
+            "{id} needs signing in. Open this link in your browser to reconnect (expires in {mins} minutes):\n\
+             {}\n\n\
+             Show this clickable link to the user in chat. Once they finish signing in, retry the call.",
+            link.url
+        ))
+    }
+
+    async fn connect(
+        &self,
+        config: &Config,
+        app: Option<&str>,
+        account: Option<&str>,
+        action: Option<&str>,
+        client: &str,
     ) -> Result<CallToolResult> {
-        if query.is_none() && service.is_none() {
-            bail!("give a `query`, a `service`, or both");
-        }
         let index = Index::load(&self.home);
-        let limit = if query.is_some() { 10 } else { 100 };
-        let mut out = String::new();
-        let mut new_apps: Vec<&str> = Vec::new();
-        let mut listed: HashSet<(String, String)> = HashSet::new();
-        let service = service.map(|s| accounts::app_of(s).to_owned());
-        let service = service.as_deref();
-        // `gmail` covers all its accounts; the index matches app names too.
-        let hits = index.search(config, query.unwrap_or(""), service, usize::MAX);
-        // Blocked tools are hidden: as far as agents know, they don't exist.
-        let hits = hits
+        let vault = Vault::open(&self.home).ok();
+        let secrets = vault.as_ref().map(|v| &v.data.secrets);
+        let logins = vault.as_ref().map(|v| &v.data.logins);
+        let now = unix_now();
+
+        if app.is_none() || action == Some("status") {
+            let filter_app = app.map(|a| accounts::app_of(a).to_owned());
+            let mut lines = Vec::new();
+            let mut any_not_ready = false;
+            for (id, server) in config.enabled() {
+                if !policy::is_enabled_for_client(server, Some(client)) {
+                    continue;
+                }
+                if let Some(want) = app {
+                    let matches_id = id == want;
+                    let matches_app = filter_app
+                        .as_deref()
+                        .is_some_and(|a| accounts::app_of(id) == a);
+                    let matches_alias = server
+                        .alias
+                        .as_deref()
+                        .is_some_and(|al| al.eq_ignore_ascii_case(want));
+                    if !matches_id && !matches_app && !matches_alias {
+                        continue;
+                    }
+                }
+                if let Some(acc) = account {
+                    let ident = index.identity(config, id);
+                    let matches = id == acc
+                        || server
+                            .alias
+                            .as_deref()
+                            .is_some_and(|a| a.eq_ignore_ascii_case(acc))
+                        || ident.is_some_and(|i| i.eq_ignore_ascii_case(acc));
+                    if !matches {
+                        continue;
+                    }
+                }
+                let mut meta = Vec::new();
+                if let Some(alias) = &server.alias {
+                    meta.push(alias.as_str());
+                }
+                if let Some(ident) = index.identity(config, id).filter(|s| !s.is_empty()) {
+                    meta.push(ident);
+                }
+                let label = if meta.is_empty() {
+                    id.clone()
+                } else {
+                    format!("{id} ({})", meta.join(" · "))
+                };
+                let state = if let Some(problem) =
+                    index.problem_with_logins(id, server, secrets, logins, now)
+                {
+                    any_not_ready = true;
+                    format!("NOT READY ({problem})")
+                } else if server.uses_browser() {
+                    match logins.and_then(|l| l.get(id)) {
+                        Some(json) => {
+                            let h = login::health(json, now);
+                            if h.expired {
+                                any_not_ready = true;
+                                "NOT READY (sign-in expired)".into()
+                            } else if let Some(w) = h.warning {
+                                format!("connected ({w})")
+                            } else {
+                                "connected".into()
+                            }
+                        }
+                        None => "ready".into(),
+                    }
+                } else {
+                    "connected".into()
+                };
+                lines.push(format!("{label}: {state}"));
+            }
+            if lines.is_empty() {
+                return Ok(text("No matching enabled apps."));
+            }
+            let mut out = lines.join("\n");
+            out.push('\n');
+            if any_not_ready {
+                out.push_str(
+                    "Call gw_connect(app=\"<app>\") to get a clickable sign-in link for the user.\n",
+                );
+            }
+            return Ok(text(out));
+        }
+
+        let app_name = app.expect("checked above");
+        let id = accounts::resolve_with_index(config, &index, app_name, account)?;
+        let server = config.server(&id)?;
+        ensure!(
+            policy::is_enabled_for_client(server, Some(client)),
+            "server {id} is disabled for {client}"
+        );
+        if server.uses_browser() {
+            return Ok(text(self.connect_link_response(config, &id).await?));
+        }
+        let missing: Vec<&str> = server
+            .secret_names()
             .into_iter()
-            .filter(|(id, tool)| {
-                policy::decide(config.confirm, &config.servers[*id], tool) != Decision::Deny
-            })
-            .take(limit * 4);
-        for (id, tool) in hits {
-            // Several accounts of one app have the same tools: list them once, as `app.tool`.
-            let app = accounts::app_of(id);
-            let shown = if accounts::of(config, app).len() > 1 {
-                app
-            } else {
-                id
-            };
-            if !listed.insert((shown.to_owned(), tool.name.to_string())) || listed.len() > limit {
+            .filter(|n| secrets.is_none_or(|s| !s.contains_key(*n)))
+            .collect();
+        if !missing.is_empty() {
+            return Ok(text(format!(
+                "{id} uses token/key auth and is missing secret(s): {}. Ask the user to run `gw auth {id}` (or `gw secret set {}`).",
+                missing.join(", "),
+                missing[0]
+            )));
+        }
+        Ok(text(format!(
+            "{id} does not use browser sign-in. Run `gw auth {id}` if it needs re-authentication."
+        )))
+    }
+
+    async fn lazy_fill_cache(&self, config: &Config, queries: &[SearchQuery], client: &str) {
+        let index = Index::load(&self.home);
+        let unscoped = queries.iter().any(|q| q.service.is_none());
+        let wanted_apps: HashSet<String> = queries
+            .iter()
+            .filter_map(|q| q.service.as_deref().map(|s| accounts::app_of(s).to_owned()))
+            .collect();
+        let wanted_raw: HashSet<&str> = queries
+            .iter()
+            .filter_map(|q| q.service.as_deref())
+            .collect();
+
+        let home = self.home.clone();
+        let vault = tokio::task::spawn_blocking(move || Vault::open(&home).ok())
+            .await
+            .ok()
+            .flatten();
+        let Some(vault) = vault else {
+            return;
+        };
+        let now = unix_now();
+        let mut to_start = Vec::new();
+        for (id, server) in config.enabled() {
+            if !policy::is_enabled_for_client(server, Some(client)) {
                 continue;
             }
-            if !new_apps.contains(&id)
-                && !self.introduced.lock().unwrap().contains(id)
-                && self.introduction(config, id).is_some()
-            {
-                new_apps.push(id);
+            if index.servers.contains_key(id) {
+                continue;
             }
-            let description = tool.description.as_deref().unwrap_or("");
-            let line: String = description
-                .lines()
-                .next()
-                .unwrap_or("")
-                .chars()
-                .take(120)
-                .collect();
-            let note = match policy::decide(config.confirm, &config.servers[id], tool) {
-                Decision::Confirm => " [asks user]",
-                Decision::Allow | Decision::Deny => "",
-            };
-            out.push_str(&format!("{shown}.{}{note}: {line}\n", tool.name));
+            if !unscoped
+                && !wanted_raw.contains(id.as_str())
+                && !wanted_apps.contains(accounts::app_of(id))
+            {
+                continue;
+            }
+            if !trust::is_approved(config, id, server, &vault) {
+                continue;
+            }
+            if index
+                .problem_with_logins(
+                    id,
+                    server,
+                    Some(&vault.data.secrets),
+                    Some(&vault.data.logins),
+                    now,
+                )
+                .is_some()
+            {
+                continue;
+            }
+            to_start.push(id.clone());
         }
+        if to_start.is_empty() {
+            return;
+        }
+        let mut set = JoinSet::new();
+        for id in to_start {
+            let manager = self.manager.clone();
+            let config = config.clone();
+            set.spawn(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    manager.ensure_started(&config, &id),
+                )
+                .await;
+            });
+        }
+        while set.join_next().await.is_some() {}
+    }
+
+    async fn search(
+        &self,
+        config: &Config,
+        args: &JsonObject,
+        client: &str,
+    ) -> Result<CallToolResult> {
+        let single_q = string(args, "query").map(str::to_owned);
+        let single_s = string(args, "service").map(str::to_owned);
+        let mut queries: Vec<SearchQuery> = Vec::new();
+        if single_q.is_some() || single_s.is_some() {
+            queries.push(SearchQuery {
+                query: single_q,
+                service: single_s,
+            });
+        }
+        if let Some(arr) = args.get("queries").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(obj) = item.as_object() {
+                    let q = string(obj, "query").map(str::to_owned);
+                    let s = string(obj, "service").map(str::to_owned);
+                    if q.is_some() || s.is_some() {
+                        queries.push(SearchQuery {
+                            query: q,
+                            service: s,
+                        });
+                    }
+                }
+            }
+        }
+        if queries.is_empty() {
+            return Ok(text(self.overview(config, Some(client))));
+        }
+
+        self.lazy_fill_cache(config, &queries, client).await;
+        let index = Index::load(&self.home);
+
+        let mut out = String::new();
+        let mut listed: HashSet<(String, String)> = HashSet::new();
+        let mut intros: Vec<(String, String)> = Vec::new();
+        let mut intro_apps: HashSet<String> = HashSet::new();
+
+        let multi = queries.len() > 1;
+        for sq in &queries {
+            let limit = match (sq.query.is_some(), multi) {
+                (true, true) => 6,
+                (true, false) => 10,
+                (false, _) => 100,
+            };
+            let svc_app = sq
+                .service
+                .as_deref()
+                .map(|s| accounts::app_of(s).to_owned());
+            let hits = index.search(
+                config,
+                sq.query.as_deref().unwrap_or(""),
+                svc_app.as_deref(),
+                usize::MAX,
+            );
+            let mut added_for_query = 0usize;
+            for (id, tool) in hits {
+                let server = &config.servers[id];
+                if !policy::is_enabled_for_client(server, Some(client)) {
+                    continue;
+                }
+                let decision =
+                    policy::decide_for_client(config.confirm, server, tool, Some(client));
+                if decision == Decision::Deny {
+                    continue;
+                }
+                // Several accounts of one app have the same tools: list them once, as `app.tool`.
+                let app = accounts::app_of(id);
+                let shown = if accounts::of(config, app).len() > 1 {
+                    app
+                } else {
+                    id
+                };
+                if !listed.insert((shown.to_owned(), tool.name.to_string())) {
+                    continue;
+                }
+                added_for_query += 1;
+                if !intro_apps.contains(app)
+                    && !self.introduced.lock().unwrap().contains(app)
+                    && let Some(intro) = self.introduction(config, id)
+                {
+                    self.introduced.lock().unwrap().insert(app.to_owned());
+                    intro_apps.insert(app.to_owned());
+                    intros.push((app.to_owned(), intro));
+                }
+                let (sig, _needs_describe) = compact_signature(tool);
+                let description = tool.description.as_deref().unwrap_or("");
+                let line: String = description
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(110)
+                    .collect();
+                let asks_tag = match decision {
+                    Decision::Confirm => " [asks user]",
+                    Decision::Allow | Decision::Deny => "",
+                };
+                out.push_str(&format!("{shown}.{}{sig}{asks_tag}: {line}\n", tool.name));
+                if added_for_query >= limit {
+                    break;
+                }
+            }
+        }
+
         if out.is_empty() {
             out.push_str("No matching tools. Try other words, or `service` alone.\n");
         }
-        if !new_apps.is_empty() {
-            let apps = new_apps.join("`, `");
-            out.push_str(&format!(
-                "Before using these, open with gw_skill: `{apps}`\n"
-            ));
+
+        for (app, intro) in intros {
+            out.push_str(&format!("\n---\nAbout {app}:\n{intro}\n"));
         }
+
         let problems = self.problems(config, &index);
-        for (id, _) in config.enabled() {
-            if service.is_some_and(|s| s != id && s != accounts::app_of(id)) {
+        let unscoped = queries.iter().any(|q| q.service.is_none());
+        let wanted_apps: HashSet<String> = queries
+            .iter()
+            .filter_map(|q| q.service.as_deref().map(|s| accounts::app_of(s).to_owned()))
+            .collect();
+        let wanted_raw: HashSet<&str> = queries
+            .iter()
+            .filter_map(|q| q.service.as_deref())
+            .collect();
+        for (id, server) in config.enabled() {
+            if !policy::is_enabled_for_client(server, Some(client)) {
                 continue;
             }
-            match problems.get(id) {
-                Some(problem) => out.push_str(&format!("{id} is not ready: {problem}\n")),
-                None if !index.servers.contains_key(id) => out.push_str(&format!(
-                    "{id} isn't searchable until the user runs `gw index {id}`\n"
-                )),
-                None => {}
+            if !unscoped
+                && !wanted_raw.contains(id.as_str())
+                && !wanted_apps.contains(accounts::app_of(id))
+            {
+                continue;
+            }
+            if let Some(problem) = problems.get(id) {
+                out.push_str(&format!("{id} is not ready: {problem}\n"));
             }
         }
         Ok(text(out))
@@ -584,45 +1357,137 @@ impl Gateway {
         config: &Config,
         tool_id: &str,
         account: Option<&str>,
+        client: Option<&str>,
     ) -> Result<(String, Tool)> {
         let (service, name) = tool_id
             .split_once('.')
             .context("tool must look like `service.tool` (use gw_search)")?;
-        let id = &accounts::resolve(config, service, account)?;
+        let index = Index::load(&self.home);
+        let id = accounts::resolve_with_index(config, &index, service, account)?;
+        let server = config.server(&id)?;
         let missing = || format!("{id} has no tool named {name} (use gw_search)");
-        let tool = match Index::load(&self.home).tool(id, name) {
-            Some(tool) => tool.clone(),
-            None => {
-                self.manager.ensure_started(config, id).await?;
-                let index = Index::load(&self.home);
-                index.tool(id, name).with_context(missing)?.clone()
-            }
-        };
-        if policy::decide(config.confirm, config.server(id)?, &tool) == Decision::Deny {
+        if !policy::is_enabled_for_client(server, client) {
             bail!(Hidden(missing()));
         }
-        Ok((id.clone(), tool))
+        let tool = match index.tool(&id, name) {
+            Some(tool) => tool.clone(),
+            None => {
+                self.manager.ensure_started(config, &id).await?;
+                let index = Index::load(&self.home);
+                index.tool(&id, name).with_context(missing)?.clone()
+            }
+        };
+        if policy::decide_for_client(config.confirm, server, &tool, client) == Decision::Deny {
+            bail!(Hidden(missing()));
+        }
+        Ok((id, tool))
     }
 
     async fn describe(
         &self,
         config: &Config,
-        tool_id: &str,
-        account: Option<&str>,
+        args: &JsonObject,
+        client: &str,
     ) -> Result<CallToolResult> {
-        let (id, tool) = self.find(config, tool_id, account).await?;
-        let policy = match policy::decide(config.confirm, config.server(&id)?, &tool) {
-            Decision::Confirm => "asks the user first",
-            Decision::Allow | Decision::Deny => "runs without asking",
-        };
-        let mut result = text(serde_json::to_string(&json!({
-            "tool": format!("{id}.{}", tool.name),
-            "policy": policy,
-            "description": tool.description,
-            "args": tool.input_schema,
-        }))?);
-        result.content.extend(self.introduce(config, &id));
+        let account = string(args, "account");
+        let single = string(args, "tool");
+        let batch: Vec<String> = args
+            .get("tools")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if single.is_none() && batch.is_empty() {
+            bail!("`tool` or `tools` is required");
+        }
+
+        if batch.is_empty() {
+            let tool_id = single.expect("checked above");
+            let (id, tool) = self.find(config, tool_id, account, Some(client)).await?;
+            let policy_label = match policy::decide_for_client(
+                config.confirm,
+                config.server(&id)?,
+                &tool,
+                Some(client),
+            ) {
+                Decision::Confirm => "asks the user first",
+                Decision::Allow | Decision::Deny => "runs without asking",
+            };
+            let mut result = text(serde_json::to_string(&json!({
+                "tool": format!("{id}.{}", tool.name),
+                "policy": policy_label,
+                "description": tool.description,
+                "args": tool.input_schema,
+            }))?);
+            result.content.extend(self.introduce(config, &id));
+            return Ok(result);
+        }
+
+        let mut list: Vec<String> = Vec::new();
+        if let Some(t) = single {
+            list.push(t.to_owned());
+        }
+        list.extend(batch);
+
+        let mut described = Vec::with_capacity(list.len());
+        let mut intros = Vec::new();
+        for tool_id in list {
+            match self.find(config, &tool_id, account, Some(client)).await {
+                Ok((id, tool)) => {
+                    let policy_label = match policy::decide_for_client(
+                        config.confirm,
+                        config.server(&id)?,
+                        &tool,
+                        Some(client),
+                    ) {
+                        Decision::Confirm => "asks the user first",
+                        Decision::Allow | Decision::Deny => "runs without asking",
+                    };
+                    described.push(json!({
+                        "tool": format!("{id}.{}", tool.name),
+                        "policy": policy_label,
+                        "description": tool.description,
+                        "args": tool.input_schema,
+                    }));
+                    if let Some(block) = self.introduce(config, &id) {
+                        intros.push(block);
+                    }
+                }
+                Err(e) => {
+                    described.push(json!({
+                        "tool": tool_id,
+                        "error": format!("{e:#}"),
+                    }));
+                }
+            }
+        }
+        let mut result = text(serde_json::to_string(&json!({ "tools": described }))?);
+        result.content.extend(intros);
         Ok(result)
+    }
+
+    fn budget_result(&self, config: &Config, server: &Server, result: &mut CallToolResult) {
+        let limit = server
+            .max_response_chars
+            .unwrap_or(config.max_response_chars);
+        for block in &mut result.content {
+            if let ContentBlock::Text(tc) = block {
+                tc.text = compact_and_budget(&self.home, &tc.text, limit);
+            }
+        }
+    }
+
+    fn record_audit(&self, entry: &audit::Entry) {
+        if let Err(e) = audit::append(&self.home, entry) {
+            eprintln!("gw: audit log: {e:#}");
+        }
     }
 
     async fn call(
@@ -635,62 +1500,83 @@ impl Gateway {
         context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResult> {
         let began = Instant::now();
+        let index = Index::load(&self.home);
         // Logged as the account it went to.
-        let (tool_id, account) = &match tool_id.split_once('.') {
-            Some((service, name)) => match accounts::resolve(config, service, account) {
-                Ok(id) => (format!("{id}.{name}"), None),
-                // Left as asked, so the same error reaches the agent.
-                Err(_) => (tool_id.to_owned(), account),
-            },
-            None => (tool_id.to_owned(), account),
+        let (resolved_tool_id, resolved_account) = match tool_id.split_once('.') {
+            Some((service, name)) => {
+                match accounts::resolve_with_index(config, &index, service, account) {
+                    Ok(id) => (format!("{id}.{name}"), Some(id)),
+                    // Left as asked, so the same error reaches the agent.
+                    Err(_) => (tool_id.to_owned(), account.map(str::to_owned)),
+                }
+            }
+            None => (tool_id.to_owned(), account.map(str::to_owned)),
         };
         let mut entry = audit::Entry {
             at: audit::now(),
             client: client.to_owned(),
-            tool: tool_id.to_owned(),
+            tool: resolved_tool_id.clone(),
             args: args.keys().cloned().collect(),
             result: String::new(),
             ms: 0,
         };
         let result = self
-            .checked_call(config, tool_id, *account, args, &mut entry.result, context)
+            .checked_call(
+                config,
+                &resolved_tool_id,
+                resolved_account.as_deref(),
+                args,
+                client,
+                &mut entry.result,
+                context,
+            )
             .await;
         if entry.result.is_empty() {
             let failed = result.as_ref().map_or(true, |r| r.is_error == Some(true));
             entry.result = if failed { "error" } else { "ok" }.into();
         }
         entry.ms = began.elapsed().as_millis() as u64;
-        if let Err(e) = audit::append(&self.home, &entry) {
-            eprintln!("gw: audit log: {e:#}");
-        }
+        self.record_audit(&entry);
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn checked_call(
         &self,
         config: &Config,
         tool_id: &str,
         account: Option<&str>,
         args: JsonObject,
+        client: &str,
         outcome: &mut String,
         context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResult> {
-        let (id, tool) = match self.find(config, tool_id, account).await {
+        let (id, tool) = match self.find(config, tool_id, account, Some(client)).await {
             Ok(found) => found,
             Err(e) => {
+                if let Some(NeedsSignIn(need_id)) = e.downcast_ref::<NeedsSignIn>()
+                    && config.server(need_id).is_ok_and(Server::uses_browser)
+                {
+                    *outcome = "needs-auth".into();
+                    if let Ok(msg) = self.connect_link_response(config, need_id).await {
+                        return Ok(text(msg));
+                    }
+                }
                 if e.is::<Hidden>() {
                     *outcome = "denied".into();
                 }
                 return Err(e);
             }
         };
-        match policy::decide(config.confirm, config.server(&id)?, &tool) {
+        let server = config.server(&id)?;
+        let decision = policy::decide_for_client(config.confirm, server, &tool, Some(client));
+        match decision {
             Decision::Allow => {}
             // `find` never returns a blocked tool.
             Decision::Deny => unreachable!(),
             Decision::Confirm => {
-                let args = serde_json::to_string_pretty(&args)?;
-                let answer = ask(policy::question(tool_id, &args), context).await;
+                let args_pretty = serde_json::to_string_pretty(&args)?;
+                let answer = ask(policy::question(tool_id, &args_pretty), context).await;
                 let refusal = match answer {
                     Answer::Approved => None,
                     Answer::Declined => Some((
@@ -712,10 +1598,272 @@ impl Gateway {
                 }
             }
         }
-        let mut result = self.manager.call(config, &id, &tool.name, args).await?;
+        let retry = decision == Decision::Allow;
+        let mut result = match self
+            .manager
+            .call_with_retry(config, &id, &tool.name, args, retry)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(NeedsSignIn(need_id)) = e.downcast_ref::<NeedsSignIn>()
+                    && config.server(need_id).is_ok_and(Server::uses_browser)
+                {
+                    *outcome = "needs-auth".into();
+                    if let Ok(msg) = self.connect_link_response(config, need_id).await {
+                        return Ok(text(msg));
+                    }
+                }
+                return Err(e);
+            }
+        };
+        self.budget_result(config, server, &mut result);
         result.content.extend(self.introduce(config, &id));
         Ok(result)
     }
+
+    async fn call_batch(
+        &self,
+        config: &Config,
+        items: Vec<BatchItem>,
+        client: &str,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<CallToolResult> {
+        let total = items.len();
+        let mut slots: Vec<Option<Value>> = vec![None; total];
+        let mut touched_ids: Vec<String> = Vec::new();
+        let mut allow_queue: Vec<(usize, String, Tool, JsonObject, String)> = Vec::new();
+        let mut confirm_queue: Vec<(usize, String, Tool, JsonObject, String)> = Vec::new();
+
+        for (idx, item) in items.into_iter().enumerate() {
+            let began = Instant::now();
+            let arg_keys: Vec<String> = item.args.keys().cloned().collect();
+            let index = Index::load(&self.home);
+            let logged_tool = match item.tool_id.split_once('.') {
+                Some((service, name)) => match accounts::resolve_with_index(
+                    config,
+                    &index,
+                    service,
+                    item.account.as_deref(),
+                ) {
+                    Ok(id) => format!("{id}.{name}"),
+                    Err(_) => item.tool_id.clone(),
+                },
+                None => item.tool_id.clone(),
+            };
+            match self
+                .find(config, &item.tool_id, item.account.as_deref(), Some(client))
+                .await
+            {
+                Ok((id, tool)) => {
+                    let server = config.server(&id)?;
+                    let decision =
+                        policy::decide_for_client(config.confirm, server, &tool, Some(client));
+                    match decision {
+                        Decision::Allow => {
+                            allow_queue.push((idx, id, tool, item.args, logged_tool));
+                        }
+                        Decision::Confirm => {
+                            confirm_queue.push((idx, id, tool, item.args, logged_tool));
+                        }
+                        Decision::Deny => unreachable!(),
+                    }
+                }
+                Err(e) => {
+                    let (outcome, val) = if let Some(NeedsSignIn(need_id)) =
+                        e.downcast_ref::<NeedsSignIn>()
+                        && config.server(need_id).is_ok_and(Server::uses_browser)
+                    {
+                        let msg = self
+                            .connect_link_response(config, need_id)
+                            .await
+                            .unwrap_or_else(|_| format!("{e:#}"));
+                        (
+                            "needs-auth".to_owned(),
+                            json!({"tool": logged_tool, "ok": false, "needs_auth": true, "message": msg}),
+                        )
+                    } else {
+                        let outcome = if e.is::<Hidden>() { "denied" } else { "error" };
+                        (
+                            outcome.to_owned(),
+                            json!({"tool": logged_tool, "ok": false, "error": format!("{e:#}")}),
+                        )
+                    };
+                    self.record_audit(&audit::Entry {
+                        at: audit::now(),
+                        client: client.to_owned(),
+                        tool: logged_tool,
+                        args: arg_keys,
+                        result: outcome,
+                        ms: began.elapsed().as_millis() as u64,
+                    });
+                    slots[idx] = Some(val);
+                }
+            }
+        }
+
+        // Run all Decision::Allow calls concurrently.
+        let mut join_set = JoinSet::new();
+        for (idx, id, tool, call_args, logged_tool) in allow_queue {
+            let gw = self.clone();
+            let config = config.clone();
+            let client_owned = client.to_owned();
+            join_set.spawn(async move {
+                let began = Instant::now();
+                let arg_keys: Vec<String> = call_args.keys().cloned().collect();
+                let res = gw
+                    .manager
+                    .call_with_retry(&config, &id, &tool.name, call_args, true)
+                    .await;
+                let (outcome, slot_val) = match res {
+                    Ok(mut call_res) => {
+                        if let Ok(server) = config.server(&id) {
+                            gw.budget_result(&config, server, &mut call_res);
+                        }
+                        let failed = call_res.is_error == Some(true);
+                        (
+                            if failed { "error" } else { "ok" }.to_owned(),
+                            batch_result_json(&logged_tool, &call_res),
+                        )
+                    }
+                    Err(e) => {
+                        if let Some(NeedsSignIn(need_id)) = e.downcast_ref::<NeedsSignIn>()
+                            && config.server(need_id).is_ok_and(Server::uses_browser)
+                        {
+                            let msg = gw
+                                .connect_link_response(&config, need_id)
+                                .await
+                                .unwrap_or_else(|_| format!("{e:#}"));
+                            (
+                                "needs-auth".to_owned(),
+                                json!({"tool": logged_tool, "ok": false, "needs_auth": true, "message": msg}),
+                            )
+                        } else {
+                            (
+                                "error".to_owned(),
+                                json!({"tool": logged_tool, "ok": false, "error": format!("{e:#}")}),
+                            )
+                        }
+                    }
+                };
+                gw.record_audit(&audit::Entry {
+                    at: audit::now(),
+                    client: client_owned,
+                    tool: logged_tool,
+                    args: arg_keys,
+                    result: outcome,
+                    ms: began.elapsed().as_millis() as u64,
+                });
+                (idx, id, slot_val)
+            });
+        }
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((idx, id, val)) = joined {
+                slots[idx] = Some(val);
+                touched_ids.push(id);
+            }
+        }
+
+        // Run Decision::Confirm calls sequentially so approval prompts never collide.
+        for (idx, id, tool, call_args, logged_tool) in confirm_queue {
+            let began = Instant::now();
+            let arg_keys: Vec<String> = call_args.keys().cloned().collect();
+            let args_pretty = serde_json::to_string_pretty(&call_args)?;
+            let answer = ask(policy::question(&logged_tool, &args_pretty), context).await;
+            let refusal = match answer {
+                Answer::Approved => None,
+                Answer::Declined => Some((
+                    "declined",
+                    "The user declined this call. Stop and ask them what they want.",
+                )),
+                Answer::TimedOut => Some((
+                    "no-answer",
+                    "The user didn't respond to the approval prompt, so nothing ran. Tell them.",
+                )),
+                Answer::Unavailable => Some((
+                    "no-answer",
+                    "This needs the user's approval, but there is no screen to ask on, so nothing ran.",
+                )),
+            };
+            let (outcome, val) = if let Some((label, message)) = refusal {
+                (
+                    label.to_owned(),
+                    json!({"tool": logged_tool, "ok": false, "error": message}),
+                )
+            } else {
+                match self
+                    .manager
+                    .call_with_retry(config, &id, &tool.name, call_args, false)
+                    .await
+                {
+                    Ok(mut call_res) => {
+                        if let Ok(server) = config.server(&id) {
+                            self.budget_result(config, server, &mut call_res);
+                        }
+                        touched_ids.push(id.clone());
+                        let failed = call_res.is_error == Some(true);
+                        (
+                            if failed { "error" } else { "ok" }.into(),
+                            batch_result_json(&logged_tool, &call_res),
+                        )
+                    }
+                    Err(e) => {
+                        if let Some(NeedsSignIn(need_id)) = e.downcast_ref::<NeedsSignIn>()
+                            && config.server(need_id).is_ok_and(Server::uses_browser)
+                        {
+                            let msg = self
+                                .connect_link_response(config, need_id)
+                                .await
+                                .unwrap_or_else(|_| format!("{e:#}"));
+                            (
+                                "needs-auth".into(),
+                                json!({"tool": logged_tool, "ok": false, "needs_auth": true, "message": msg}),
+                            )
+                        } else {
+                            (
+                                "error".into(),
+                                json!({"tool": logged_tool, "ok": false, "error": format!("{e:#}")}),
+                            )
+                        }
+                    }
+                }
+            };
+            self.record_audit(&audit::Entry {
+                at: audit::now(),
+                client: client.to_owned(),
+                tool: logged_tool,
+                args: arg_keys,
+                result: outcome,
+                ms: began.elapsed().as_millis() as u64,
+            });
+            slots[idx] = Some(val);
+        }
+
+        let results: Vec<Value> = slots
+            .into_iter()
+            .map(|s| s.unwrap_or_else(|| json!({"ok": false, "error": "internal error"})))
+            .collect();
+        let mut out = text(serde_json::to_string(&json!({ "results": results }))?);
+        for id in touched_ids {
+            out.content.extend(self.introduce(config, &id));
+        }
+        Ok(out)
+    }
+}
+
+fn batch_result_json(tool: &str, res: &CallToolResult) -> Value {
+    let ok = res.is_error != Some(true);
+    let combined: String = res
+        .content
+        .iter()
+        .filter_map(|b| b.as_text().map(|t| t.text.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !ok {
+        return json!({"tool": tool, "ok": false, "error": combined});
+    }
+    let body = serde_json::from_str::<Value>(&combined).unwrap_or(Value::String(combined));
+    json!({"tool": tool, "ok": true, "result": body})
 }
 
 #[cfg(test)]
@@ -756,5 +1904,186 @@ enabled = false
         );
         assert!(!relevant.contains("ONLY"));
         assert_eq!(apps_line(&Config::default()), "none connected yet");
+
+        // Advertised tool list stays compact (< 3000 bytes) with exactly 5 tools.
+        let listed = ListToolsResult::with_all_items(tools(&c));
+        assert_eq!(listed.tools.len(), 5);
+        let serialized = serde_json::to_string(&listed).unwrap();
+        assert!(
+            serialized.len() < 3000,
+            "tools/list too large: {}",
+            serialized.len()
+        );
+    }
+
+    #[test]
+    fn apps_line_shows_identities_and_caps_over_ten_apps() {
+        let c = Config::parse(
+            r#"
+[servers.gmail]
+url = "https://a.example/mcp"
+alias = "work"
+identity = "aymendnb@gmail.com"
+[servers.gmail-school]
+url = "https://b.example/mcp"
+alias = "school"
+[servers.notion]
+url = "https://c.example/mcp"
+"#,
+        )
+        .unwrap();
+        let idx = Index {
+            identities: BTreeMap::from([("notion".into(), "Acme HQ".into())]),
+            ..Default::default()
+        };
+        assert_eq!(
+            apps_line_with_index(&c, Some(&idx)),
+            "Gmail (work: aymendnb@gmail.com, school), Notion (Acme HQ)"
+        );
+
+        // > 10 apps caps at 8 + (+N more via gw_search)
+        let mut toml = String::new();
+        for i in 1..=12 {
+            toml.push_str(&format!(
+                "[servers.app{i:02}]\nurl = \"https://app{i}.example/mcp\"\n"
+            ));
+        }
+        let big = Config::parse(&toml).unwrap();
+        let line = apps_line(&big);
+        assert!(line.ends_with("(+4 more via gw_search)"), "{line}");
+        assert!(line.contains("app08") && !line.contains("app09"), "{line}");
+    }
+
+    #[test]
+    fn compact_signature_formats_simple_and_complex_tools() {
+        let make = |schema: Value| {
+            let Value::Object(obj) = schema else {
+                unreachable!()
+            };
+            Tool::new("t", "desc", obj)
+        };
+        assert_eq!(
+            compact_signature(&make(json!({"type": "object"}))),
+            ("()".into(), false)
+        );
+
+        let simple = make(json!({
+            "type": "object",
+            "properties": {
+                "pageSize": {"type": "integer"},
+                "query": {"type": "string"}
+            },
+            "required": ["query"]
+        }));
+        assert_eq!(
+            compact_signature(&simple),
+            ("(query: string, pageSize?: integer)".into(), false)
+        );
+
+        let nested = make(json!({
+            "type": "object",
+            "properties": {
+                "filter": {"type": "object", "properties": {"a": {"type": "string"}}}
+            },
+            "required": ["filter"]
+        }));
+        let (sig, needs) = compact_signature(&nested);
+        assert!(needs);
+        assert!(
+            sig.contains("filter: object") && sig.contains("use gw_describe"),
+            "{sig}"
+        );
+
+        let many = make(json!({
+            "type": "object",
+            "properties": {
+                "a": {"type": "string"},
+                "b": {"type": "string"},
+                "c": {"type": "string"},
+                "d": {"type": "string"},
+                "e": {"type": "string"},
+                "f": {"type": "string"},
+                "g": {"type": "string"}
+            },
+            "required": ["a", "b"]
+        }));
+        let (sig, needs) = compact_signature(&many);
+        assert!(needs);
+        assert!(sig.contains("+3 more; use gw_describe"), "{sig}");
+    }
+
+    #[test]
+    fn compact_and_budget_minifies_json_and_truncates_arrays_and_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = GwHome::at(dir.path());
+
+        // 1. Pretty JSON is losslessly minified when under limit.
+        let pretty = "{\n  \"a\": 1,\n  \"b\": [\n    2,\n    3\n  ]\n}";
+        assert_eq!(
+            compact_and_budget(&home, pretty, 1000),
+            r#"{"a":1,"b":[2,3]}"#
+        );
+
+        // 2. Large JSON array is truncated cleanly and saved to tmp/.
+        let items: Vec<Value> = (0..40)
+            .map(|i| json!({"id": i, "title": format!("Item number {i} with padding")}))
+            .collect();
+        let big_arr = serde_json::to_string_pretty(&items).unwrap();
+        let out = compact_and_budget(&home, &big_arr, 500);
+        assert!(out.contains("[truncated: showing "), "{out}");
+        assert!(out.contains("of 40 items"), "{out}");
+        assert!(out.contains("/tmp/resp-"), "{out}");
+        let tmp_files: Vec<_> = fs::read_dir(home.root().join("tmp"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(tmp_files.len(), 1);
+
+        // 3. Large JSON object with dominant array field truncates that array.
+        let big_obj = serde_json::to_string(&json!({"next": "tok", "files": items})).unwrap();
+        let out_obj = compact_and_budget(&home, &big_obj, 500);
+        assert!(
+            out_obj.contains("\"next\":\"tok\"") && out_obj.contains("of 40 items"),
+            "{out_obj}"
+        );
+
+        // 4. Plain text truncates head + ... + tail.
+        let big_text = "x".repeat(1000);
+        let out_text = compact_and_budget(&home, &big_text, 400);
+        assert!(out_text.contains("\n...\n"), "{out_text}");
+        assert!(
+            out_text.contains("[truncated from 1000 chars"),
+            "{out_text}"
+        );
+    }
+
+    #[test]
+    fn top_tools_line_prefers_featured_and_penalizes_noisy() {
+        let c =
+            Config::parse("[servers.clickup]\nurl = \"https://mcp.clickup.com/mcp\"\n").unwrap();
+        let tool = |n: &str| Tool::new(n.to_owned(), "", JsonObject::new());
+        let index = Index {
+            servers: BTreeMap::from([(
+                "clickup".into(),
+                vec![
+                    tool("clickup_brain_search"),
+                    tool("clickup_get_chat_channels"),
+                    tool("clickup_search"),
+                    tool("clickup_get_task"),
+                    tool("clickup_get_workspace_hierarchy"),
+                    tool("clickup_get_admin_audit"),
+                    tool("clickup_list_members"),
+                ],
+            )]),
+            ..Default::default()
+        };
+        let line = top_tools_line(&c, &index, &["clickup"], None).unwrap();
+        let first = line.split(", ").next().unwrap();
+        // Featured tools (like clickup_search / clickup_get_workspace_hierarchy / clickup_get_task) come before brain/chat/admin.
+        assert!(
+            !first.contains("brain") && !first.contains("chat") && !first.contains("admin"),
+            "{line}"
+        );
+        assert!(line.contains("(+1 more via gw_search)"), "{line}");
     }
 }

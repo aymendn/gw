@@ -25,7 +25,7 @@ use crate::config::Config;
 use crate::downstream::Manager;
 use crate::gateway::Gateway;
 use crate::home::GwHome;
-use crate::sandbox;
+use crate::{login, sandbox};
 
 const TICK: Duration = Duration::from_secs(20);
 
@@ -40,16 +40,26 @@ pub async fn run(home: &GwHome) -> Result<()> {
         let home = home.clone();
         tokio::task::spawn_blocking(move || {
             let config = Config::load(&home).unwrap_or_default();
-            sandbox::recover_all(&home, &config)
+            sandbox::recover_all(&home, &config);
+            crate::agents::heal_on_startup(&home);
         });
     }
 
     let gateway = Gateway::new(home, Arc::new(Manager::new(home)));
+    {
+        let home = home.clone();
+        let manager = gateway.manager.clone();
+        tokio::spawn(async move {
+            let config = Config::load(&home).unwrap_or_default();
+            manager.warm_up(&config).await;
+        });
+    }
     let clients = Arc::new(AtomicUsize::new(0));
     let quit = Arc::new(tokio::sync::Notify::new());
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;
     let mut tick = tokio::time::interval(TICK);
+    let mut tick_count: u64 = 0;
     let mut last_client = Instant::now();
 
     loop {
@@ -66,18 +76,31 @@ pub async fn run(home: &GwHome) -> Result<()> {
             }
             conn = control_socket.accept() => {
                 let (stream, _) = conn?;
-                let (manager, quit) = (gateway.manager.clone(), quit.clone());
+                let (home, manager, quit) = (home.clone(), gateway.manager.clone(), quit.clone());
                 let clients = clients.load(Ordering::SeqCst);
                 tokio::spawn(async move {
-                    if let Err(e) = control(stream, &manager, clients, &quit).await {
+                    if let Err(e) = control(stream, &home, &manager, clients, &quit).await {
                         eprintln!("gw: control: {e:#}");
                     }
                 });
             }
             _ = tick.tick() => {
+                tick_count = tick_count.wrapping_add(1);
                 let config = Config::load(home).unwrap_or_default();
-                let idle = Duration::from_secs(config.idle_minutes * 60);
-                gateway.manager.stop_idle(idle).await;
+                gateway.manager.stop_idle(&config).await;
+                if tick_count.is_multiple_of(15) {
+                    let home = home.clone();
+                    let servers: Vec<(String, String)> = config
+                        .enabled()
+                        .filter(|(_, s)| s.uses_browser())
+                        .filter_map(|(id, s)| Some((id.clone(), s.url.clone()?)))
+                        .collect();
+                    tokio::spawn(async move {
+                        for (id, url) in servers {
+                            let _ = login::refresh_if_needed(&home, &id, &url).await;
+                        }
+                    });
+                }
                 if clients.load(Ordering::SeqCst) > 0 {
                     last_client = Instant::now();
                 } else if last_client.elapsed() >= Duration::from_secs(config.exit_minutes * 60) {
@@ -137,13 +160,14 @@ fn bind(path: &Path) -> Result<UnixListener> {
 /// One JSON line in, one JSON line out.
 async fn control(
     stream: UnixStream,
+    home: &GwHome,
     manager: &Manager,
     clients: usize,
     quit: &tokio::sync::Notify,
 ) -> Result<()> {
     let (read, mut write) = stream.into_split();
     let mut line = String::new();
-    tokio::io::BufReader::new(read.take(4096))
+    tokio::io::BufReader::new(read.take(256 * 1024))
         .read_line(&mut line)
         .await?;
     let request: Value = serde_json::from_str(&line)?;
@@ -158,6 +182,22 @@ async fn control(
         Some("stop") => {
             let id = request["server"].as_str().unwrap_or_default();
             json!({"stopped": manager.stop(id).await})
+        }
+        Some("call") => {
+            let id = request["server"].as_str().unwrap_or_default();
+            let tool = request["tool"].as_str().unwrap_or_default();
+            let args = request
+                .get("args")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            match Config::load(home) {
+                Ok(config) => match manager.call(&config, id, tool, args).await {
+                    Ok(result) => json!({"ok": true, "result": result}),
+                    Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
+                },
+                Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
+            }
         }
         Some("shutdown") => {
             shutdown = true;

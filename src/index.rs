@@ -22,6 +22,9 @@ pub struct Index {
     /// Why each server last failed to start or answer; cleared once it works again.
     #[serde(default)]
     pub problems: BTreeMap<String, String>,
+    /// Auto-discovered account identities (email / workspace name) per server.
+    #[serde(default)]
+    pub identities: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -61,6 +64,31 @@ impl Index {
         });
     }
 
+    /// Clear any recorded problem for `server`. Best effort.
+    pub fn clear_problem(home: &GwHome, server: &str) {
+        let _ = Self::update(home, |index| {
+            index.problems.remove(server);
+        });
+    }
+
+    /// Remember an auto-discovered human account identity for `server`. Best effort.
+    pub fn set_identity(home: &GwHome, server: &str, identity: &str) {
+        let _ = Self::update(home, |index| {
+            index
+                .identities
+                .insert(server.to_owned(), identity.to_owned());
+        });
+    }
+
+    /// Human account identity for `id`, preferring config over cached index.
+    pub fn identity<'a>(&'a self, config: &'a Config, id: &str) -> Option<&'a str> {
+        config
+            .servers
+            .get(id)
+            .and_then(|s| s.identity.as_deref())
+            .or_else(|| self.identities.get(id).map(String::as_str))
+    }
+
     fn update(home: &GwHome, change: impl FnOnce(&mut Self)) -> Result<()> {
         // Several gw processes may be indexing at once.
         home.ensure()?;
@@ -76,13 +104,14 @@ impl Index {
             .context("saving tool list")
     }
 
-    /// What stops a server from working, as far as gw knows without starting it.
-    /// `secrets` are the names stored in the vault, if it could be read.
-    pub fn problem(
+    /// Like [`Self::problem_with_logins`], checking stored OAuth login health when `logins` is provided.
+    pub fn problem_with_logins(
         &self,
         id: &str,
         server: &Server,
         secrets: Option<&BTreeMap<String, String>>,
+        logins: Option<&BTreeMap<String, String>>,
+        now: u64,
     ) -> Option<String> {
         if let Some(secrets) = secrets
             && let Some(missing) = server
@@ -91,6 +120,25 @@ impl Index {
                 .find(|n| !secrets.contains_key(*n))
         {
             return Some(format!("missing {missing}: run `gw auth {id}`"));
+        }
+        if server.uses_browser()
+            && let Some(logins) = logins
+        {
+            match logins.get(id) {
+                Some(json) => {
+                    if crate::login::health(json, now).expired {
+                        return Some(format!(
+                            "{id} sign-in expired — reconnect via gw_connect or `gw auth {id}`"
+                        ));
+                    }
+                }
+                None if server.oauth.is_some() => {
+                    return Some(format!(
+                        "{id} needs signing in — connect via gw_connect or `gw auth {id}`"
+                    ));
+                }
+                None => {}
+            }
         }
         self.problems.get(id).cloned()
     }
@@ -110,11 +158,11 @@ impl Index {
         let query = terms(query);
         let mut hits = Vec::new();
         for (id, tools) in &self.servers {
-            if !config.servers.get(id).is_some_and(Server::is_enabled) {
+            let Some(srv) = config.servers.get(id).filter(|s| s.is_enabled()) else {
                 continue;
-            }
+            };
             let app = catalog::of(id);
-            if only.is_some_and(|o| o != id && Some(o) != app.map(|a| a.name)) {
+            if only.is_some_and(|o| !matches_service(o, id, app, srv.alias.as_deref())) {
                 continue;
             }
             let tags = app.map_or(String::new(), |a| format!("{} {}", a.app.title, a.app.tags));
@@ -150,6 +198,35 @@ impl Index {
             .map(|(_, _, _, id, tool)| (id, tool))
             .collect()
     }
+}
+
+/// Normalize a service/title name (`"Google Drive"`, `"google_drive"`) to `"google-drive"`.
+pub fn norm_service(s: &str) -> String {
+    s.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Whether `only` names server `id` (by id, catalog app name, catalog title, or alias).
+pub fn matches_service(
+    only: &str,
+    id: &str,
+    app: Option<catalog::Added<'_>>,
+    alias: Option<&str>,
+) -> bool {
+    let want = norm_service(only);
+    if want.is_empty() {
+        return true;
+    }
+    want == norm_service(id)
+        || app.is_some_and(|a| want == norm_service(a.name) || want == norm_service(&a.app.title))
+        || alias.is_some_and(|a| want == norm_service(a))
 }
 
 fn terms(text: &str) -> Vec<String> {
@@ -189,6 +266,7 @@ mod tests {
         let index = Index {
             skills: BTreeMap::new(),
             problems: BTreeMap::new(),
+            identities: BTreeMap::new(),
             servers: BTreeMap::from([
                 (
                     "calendar".into(),
@@ -217,5 +295,64 @@ mod tests {
         assert_eq!(top("zzz", None).len(), 0);
         assert_eq!(top("", Some("calendar")).len(), 2);
         assert!(!top("email", None).iter().any(|t| t.starts_with("off.")));
+    }
+
+    #[test]
+    fn checks_login_health_and_identities() {
+        let config = Config::parse(
+            r#"
+            [servers.gmail]
+            url = "https://gmailmcp.googleapis.com/mcp/v1"
+            identity = "cfg@gmail.com"
+            [servers.gmail.oauth]
+            scopes = ["openid"]
+            [servers.notion]
+            url = "https://mcp.notion.com/mcp"
+            "#,
+        )
+        .unwrap();
+        let index = Index {
+            identities: BTreeMap::from([
+                ("gmail".into(), "cached@gmail.com".into()),
+                ("notion".into(), "Acme HQ".into()),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(index.identity(&config, "gmail"), Some("cfg@gmail.com"));
+        assert_eq!(index.identity(&config, "notion"), Some("Acme HQ"));
+
+        let empty_logins = BTreeMap::new();
+        let missing = index
+            .problem_with_logins(
+                "gmail",
+                &config.servers["gmail"],
+                None,
+                Some(&empty_logins),
+                1000,
+            )
+            .unwrap();
+        assert!(missing.contains("needs signing in"), "{missing}");
+
+        let expired_json = serde_json::json!({
+            "client_id": "c",
+            "credentials": {
+                "client_id": "c",
+                "token_received_at": 100,
+                "token_response": { "access_token": "a", "expires_in": 60 }
+            }
+        })
+        .to_string();
+        let logins = BTreeMap::from([("gmail".into(), expired_json)]);
+        let expired = index
+            .problem_with_logins("gmail", &config.servers["gmail"], None, Some(&logins), 500)
+            .unwrap();
+        assert!(expired.contains("sign-in expired"), "{expired}");
+
+        // Service matching recognizes human titles like "google_drive" / "Google Drive".
+        let drive = catalog::of("drive");
+        assert!(matches_service("google_drive", "drive", drive, None));
+        assert!(matches_service("Google Drive", "drive", drive, None));
+        assert!(matches_service("drive", "drive", drive, None));
+        assert!(!matches_service("gmail", "drive", drive, None));
     }
 }

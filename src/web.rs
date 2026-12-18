@@ -8,26 +8,33 @@
 //! The page never sees a secret value and never answers an approval: actions run as
 //! `gw <command>` in the background, and those ask the person in their own windows.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
+use rmcp::model::CallToolRequestParams;
 use rust_embed::Embed;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::config::{self, Config};
+use crate::downstream::{self, Stderr};
 use crate::home::GwHome;
 use crate::index::Index;
-use crate::{accounts, audit, catalog, human, manage, packs, policy, skills, vault};
+use crate::vault::Vault;
+use crate::{
+    accounts, agents, audit, catalog, human, login, manage, packs, policy, service, skills, vault,
+};
 
 #[derive(Embed)]
 #[folder = "ui/dist/"]
@@ -90,13 +97,20 @@ pub async fn run(home: &GwHome, port: u16, open: bool) -> Result<()> {
             get(skill_read).put(skill_write).delete(skill_delete),
         )
         .route("/app", get(app_detail))
-        .route("/server", axum::routing::patch(server_update))
-        .route("/tool", axum::routing::patch(tool_rule))
+        .route("/server", patch(server_update))
+        .route("/tool", patch(tool_rule))
         .route("/settings", get(settings_read).patch(settings_update))
         .route("/activity", get(activity))
         .route("/keys", get(keys))
         .route("/config", get(config_read).put(config_write))
-        .route("/run", axum::routing::post(run_start))
+        .route("/try", post(try_call))
+        .route("/connect-link", post(connect_link))
+        .route("/agents", get(agents_list))
+        .route("/agents/connect", post(agents_connect))
+        .route("/agents/fix-conflicts", post(agents_fix_conflicts))
+        .route("/agents/import", post(agents_import))
+        .route("/plugin/install", post(plugin_install))
+        .route("/run", post(run_start))
         .route("/run/{id}", get(run_status))
         .layer(middleware::from_fn_with_state(ui.clone(), guard));
     let app = Router::new()
@@ -174,7 +188,7 @@ async fn asset(req: Request) -> Response {
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
             (
                 header::CONTENT_SECURITY_POLICY,
-                "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'".to_owned(),
+                "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; frame-ancestors 'none'".to_owned(),
             ),
         ],
         file.data,
@@ -195,8 +209,17 @@ async fn blocking<T: Send + 'static>(
 async fn state(State(ui): Shared) -> Reply {
     let home = ui.home.clone();
     blocking(move || {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
         let overview = manage::overview(&home)?;
         let config = Config::load(&home).unwrap_or_default();
+        let vault = Vault::open(&home).ok();
+        let index = Index::load(&home);
+        let agent_conflicts: usize = agents::inspect(&home)
+            .iter()
+            .map(|a| a.conflicts.len())
+            .sum();
         let apps: Vec<Value> = overview
             .servers
             .iter()
@@ -204,14 +227,35 @@ async fn state(State(ui): Shared) -> Reply {
                 let known = catalog::of(&s.id);
                 let server = config.servers.get(&s.id);
                 let app = accounts::app_of(&s.id);
+                let metadata = config.servers.iter().find(|(id, srv)| {
+                    accounts::app_of(id) == app && (srv.display_name.is_some() || srv.description.is_some() || srv.icon_url.is_some())
+                }).map(|(_, srv)| srv);
+                let auth_kind = match server {
+                    Some(srv) if srv.command.is_some() => "local",
+                    Some(srv) if srv.uses_browser() => "oauth",
+                    Some(srv) if srv.bearer.is_some() || !srv.headers.is_empty() => "key",
+                    _ => "none",
+                };
+                let health = vault
+                    .as_ref()
+                    .and_then(|v| v.data.logins.get(&s.id))
+                    .map(|j| login::health(j, now));
+                let auth_warning = health.as_ref().and_then(|h| h.warning.clone());
+                let auth_expires_at = health.as_ref().and_then(|h| h.expires_at);
                 json!({
                     "id": s.id,
                     "app": app,
                     "accounts": accounts::of(&config, app).len(),
                     "alias": server.and_then(|s| s.alias.clone()),
+                    "identity": index.identity(&config, &s.id),
+                    "category": catalog::category(&s.id),
+                    "auth_kind": auth_kind,
+                    "auth_warning": auth_warning,
+                    "auth_expires_at": auth_expires_at,
                     "default": server.and_then(|s| s.default) == Some(true),
-                    "title": known.map(|k| k.app.title.as_str()),
-                    "about": known.map(|k| k.app.about.as_str()),
+                    "title": metadata.and_then(|s| s.display_name.as_deref()).or_else(|| known.map(|k| k.app.title.as_str())),
+                    "about": metadata.and_then(|s| s.description.as_deref()).or_else(|| known.map(|k| k.app.about.as_str())),
+                    "icon_url": metadata.and_then(|s| s.icon_url.as_deref()),
                     "enabled": s.enabled,
                     "running": s.running,
                     "state": s.state,
@@ -226,6 +270,7 @@ async fn state(State(ui): Shared) -> Reply {
             "notices": manage::notices(&home),
             "apps": apps,
             "use_when": config.use_when.name(),
+            "agent_conflicts": agent_conflicts,
         })))
     })
     .await
@@ -236,12 +281,21 @@ async fn catalog_list(State(ui): Shared) -> Reply {
     let apps: Vec<Value> = catalog::all()
         .iter()
         .map(|(name, app)| {
+            let account_count = config
+                .servers
+                .keys()
+                .filter(|k| accounts::app_of(k) == name)
+                .count();
             json!({
                 "name": name,
                 "title": app.title,
                 "about": app.about,
                 "tags": app.tags,
-                "added": config.servers.contains_key(name),
+                "added": account_count > 0,
+                "account_count": account_count,
+                "category": catalog::category(name),
+                "auth_kind": app.auth_kind(),
+                "skills_count": app.skills_count(),
             })
         })
         .collect();
@@ -334,15 +388,30 @@ async fn skill_delete(State(ui): Shared, Query(q): Query<Named>) -> Reply {
     Ok(Json(json!({"deleted": true})))
 }
 
+fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 struct ServerChange {
     id: String,
+    display_name: Option<String>,
+    description: Option<String>,
+    icon_url: Option<String>,
     alias: Option<String>,
+    identity: Option<String>,
     default: Option<bool>,
     enabled: Option<bool>,
     allow: Option<Vec<String>>,
     confirm: Option<Vec<String>>,
     deny: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    max_response_chars: Option<Value>,
+    agents: Option<BTreeMap<String, config::AgentPolicy>>,
 }
 
 /// Change the everyday settings of one app. Anything else is edited in config.toml.
@@ -361,11 +430,35 @@ async fn server_update(State(ui): Shared, Json(change): Json<ServerChange>) -> R
             .filter(|id| **id != change.id && accounts::app_of(id) == accounts::app_of(&change.id))
             .cloned()
             .collect();
+        if let Some(url) = &change.icon_url {
+            anyhow::ensure!(
+                url.trim().is_empty() || url.trim().starts_with("https://"),
+                "Icon URL must use https://"
+            );
+        }
         config::edit(&home, |doc| {
             let servers = doc
                 .get_mut("servers")
                 .and_then(|s| s.as_table_like_mut())
                 .context("no servers in config.toml")?;
+            // Presentation belongs to the app, so update all existing accounts together.
+            for id in std::iter::once(&change.id).chain(siblings.iter()) {
+                if let Some(server) = servers.get_mut(id).and_then(|s| s.as_table_like_mut()) {
+                    for (key, value) in [
+                        ("display_name", &change.display_name),
+                        ("description", &change.description),
+                        ("icon_url", &change.icon_url),
+                    ] {
+                        if let Some(value) = value {
+                            if value.trim().is_empty() {
+                                server.remove(key);
+                            } else {
+                                server.insert(key, toml_edit::value(value.trim()));
+                            }
+                        }
+                    }
+                }
+            }
             let server = servers
                 .get_mut(&change.id)
                 .and_then(|s| s.as_table_like_mut())
@@ -384,10 +477,34 @@ async fn server_update(State(ui): Shared, Json(change): Json<ServerChange>) -> R
                     a => drop(server.insert("alias", toml_edit::value(a))),
                 }
             }
+            if let Some(identity) = &change.identity {
+                match identity.trim() {
+                    "" => drop(server.remove("identity")),
+                    v => drop(server.insert("identity", toml_edit::value(v))),
+                }
+            }
             if let Some(enabled) = change.enabled {
                 match enabled {
                     true => drop(server.remove("enabled")),
                     false => drop(server.insert("enabled", toml_edit::value(false))),
+                }
+            }
+            if let Some(max_chars) = &change.max_response_chars {
+                match max_chars {
+                    Value::Null => {
+                        server.remove("max_response_chars");
+                    }
+                    Value::Number(n) => {
+                        let Some(val) = n.as_u64() else {
+                            anyhow::bail!("max_response_chars must be a non-negative integer");
+                        };
+                        if val == 0 {
+                            server.remove("max_response_chars");
+                        } else {
+                            server.insert("max_response_chars", toml_edit::value(val as i64));
+                        }
+                    }
+                    _ => anyhow::bail!("max_response_chars must be a non-negative integer or null"),
                 }
             }
             for (key, items) in [
@@ -401,6 +518,40 @@ async fn server_update(State(ui): Shared, Json(change): Json<ServerChange>) -> R
                         drop(server.remove(key))
                     }
                     Some(items) => drop(server.insert(key, list(items))),
+                }
+            }
+            if let Some(agents_map) = &change.agents {
+                let mut agents_tbl = toml_edit::Table::new();
+                agents_tbl.set_implicit(true);
+                for (agent_name, policy) in agents_map {
+                    let agent_name = agent_name.trim();
+                    if agent_name.is_empty() {
+                        continue;
+                    }
+                    let mut tbl = toml_edit::Table::new();
+                    if let Some(enabled) = policy.enabled {
+                        tbl.insert("enabled", toml_edit::value(enabled));
+                    }
+                    if let Some(mode) = policy.mode {
+                        tbl.insert("mode", toml_edit::value(mode.name()));
+                    }
+                    for (k, items) in [
+                        ("allow", &policy.allow),
+                        ("confirm", &policy.confirm),
+                        ("deny", &policy.deny),
+                    ] {
+                        if !items.iter().all(|i| i.trim().is_empty()) {
+                            tbl.insert(k, list(items));
+                        }
+                    }
+                    if !tbl.is_empty() {
+                        agents_tbl.insert(agent_name, toml_edit::Item::Table(tbl));
+                    }
+                }
+                if agents_tbl.is_empty() {
+                    server.remove("agents");
+                } else {
+                    server.insert("agents", toml_edit::Item::Table(agents_tbl));
                 }
             }
             match change.default {
@@ -432,12 +583,31 @@ async fn server_update(State(ui): Shared, Json(change): Json<ServerChange>) -> R
 async fn app_detail(State(ui): Shared, Query(q): Query<Named>) -> Reply {
     let home = ui.home.clone();
     blocking(move || {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
         let config = Config::load(&home)?;
         let server = config
             .servers
             .get(&q.name)
             .with_context(|| format!("no app called {}", q.name))?;
         let index = Index::load(&home);
+        let health = Vault::open(&home)
+            .ok()
+            .and_then(|v| v.data.logins.get(&q.name).map(|j| login::health(j, now)))
+            .unwrap_or_default();
+        let oauth_scopes = {
+            let configured = server
+                .oauth
+                .as_ref()
+                .map(|o| o.scopes.clone())
+                .unwrap_or_default();
+            if configured.is_empty() {
+                health.scopes.clone()
+            } else {
+                configured
+            }
+        };
         let tools: Vec<Value> = index
             .servers
             .get(&q.name)
@@ -454,7 +624,15 @@ async fn app_detail(State(ui): Shared, Query(q): Query<Named>) -> Reply {
                         let write = policy::automatic(t) == policy::Decision::Confirm;
                         let about = t.description.as_deref().unwrap_or("");
                         let about = about.split(['\n', '.']).next().unwrap_or("").trim();
-                        json!({"name": t.name, "about": about, "rule": rule, "by": by, "auto": auto, "write": write})
+                        json!({
+                            "name": t.name,
+                            "about": about,
+                            "rule": rule,
+                            "by": by,
+                            "auto": auto,
+                            "write": write,
+                            "input_schema": t.input_schema,
+                        })
                     })
                     .collect()
             })
@@ -473,6 +651,11 @@ async fn app_detail(State(ui): Shared, Query(q): Query<Named>) -> Reply {
             .filter(|e| e.tool.starts_with(&prefix))
             .take(30)
             .collect();
+        let oauth_client_secret_name = server
+            .oauth
+            .as_ref()
+            .and_then(|o| o.client.as_deref())
+            .and_then(|c| c.strip_prefix("secret:"));
         Ok(Json(json!({
             "allow": server.allow,
             "confirm": server.confirm,
@@ -480,6 +663,14 @@ async fn app_detail(State(ui): Shared, Query(q): Query<Named>) -> Reply {
             "source": source,
             "local": server.command.is_some(),
             "mode": config.confirm.name(),
+            "identity": index.identity(&config, &q.name),
+            "max_response_chars": server.max_response_chars,
+            "oauth_client_secret_name": oauth_client_secret_name,
+            "oauth_scopes": oauth_scopes,
+            "auth_warning": health.warning,
+            "auth_expires_at": health.expires_at,
+            "has_refresh_token": health.has_refresh_token,
+            "agents": server.agents,
             "tools": tools,
             "calls": calls,
         })))
@@ -567,7 +758,9 @@ async fn settings_read(State(ui): Shared) -> Reply {
             "use_when": config.use_when.name(),
             "confirm": config.confirm.name(),
             "idle_minutes": config.idle_minutes,
+            "remote_idle_minutes": config.remote_idle_minutes,
             "exit_minutes": config.exit_minutes,
+            "max_response_chars": config.max_response_chars,
             "path": config.path,
         })))
     })
@@ -579,7 +772,9 @@ struct Settings {
     use_when: Option<config::UseWhen>,
     confirm: Option<config::ConfirmMode>,
     idle_minutes: Option<u64>,
+    remote_idle_minutes: Option<u64>,
     exit_minutes: Option<u64>,
+    max_response_chars: Option<usize>,
     path: Option<Vec<String>>,
 }
 
@@ -591,7 +786,9 @@ async fn settings_update(State(ui): Shared, Json(change): Json<Settings>) -> Rep
         }
         if change.confirm.is_some()
             || change.idle_minutes.is_some()
+            || change.remote_idle_minutes.is_some()
             || change.exit_minutes.is_some()
+            || change.max_response_chars.is_some()
             || change.path.is_some()
         {
             config::edit(&home, |doc| {
@@ -601,8 +798,14 @@ async fn settings_update(State(ui): Shared, Json(change): Json<Settings>) -> Rep
                 if let Some(idle) = change.idle_minutes {
                     doc.insert("idle_minutes", toml_edit::value(idle as i64));
                 }
+                if let Some(remote_idle) = change.remote_idle_minutes {
+                    doc.insert("remote_idle_minutes", toml_edit::value(remote_idle as i64));
+                }
                 if let Some(exit) = change.exit_minutes {
                     doc.insert("exit_minutes", toml_edit::value(exit as i64));
+                }
+                if let Some(max_chars) = change.max_response_chars {
+                    doc.insert("max_response_chars", toml_edit::value(max_chars as i64));
                 }
                 if let Some(paths) = &change.path {
                     let clean: Vec<&str> = paths
@@ -663,6 +866,274 @@ async fn config_write(State(ui): Shared, Json(body): Json<Text>) -> Reply {
 }
 
 #[derive(Deserialize)]
+struct TryCall {
+    id: String,
+    tool: String,
+    #[serde(default)]
+    args: serde_json::Map<String, Value>,
+}
+
+async fn try_call(State(ui): Shared, Json(body): Json<TryCall>) -> Reply {
+    let home = ui.home.clone();
+    let (id, tool_name) = (body.id.clone(), body.tool.clone());
+    let (config, decision) = blocking(move || {
+        let config = Config::load(&home)?;
+        let server = config.server(&id)?;
+        let index = Index::load(&home);
+        let tool = index
+            .tool(&id, &tool_name)
+            .with_context(|| format!("{id} has no tool called {tool_name}"))?;
+        let decision = policy::decide(config.confirm, server, tool);
+        Ok((config, decision))
+    })
+    .await?;
+
+    match decision {
+        policy::Decision::Deny => {
+            return Err(Fail(
+                StatusCode::FORBIDDEN,
+                "tool is blocked (off) by policy".into(),
+            ));
+        }
+        policy::Decision::Confirm => {
+            let tool_id = format!("{}.{}", body.id, body.tool);
+            let args_str = serde_json::to_string_pretty(&body.args).unwrap_or_default();
+            let question = policy::question(&tool_id, &args_str);
+            let answer = blocking(move || Ok(human::approve(&question))).await?;
+            if answer != human::Answer::Approved {
+                return Err(Fail(StatusCode::FORBIDDEN, "not approved".into()));
+            }
+        }
+        policy::Decision::Allow => {}
+    }
+
+    let started = Instant::now();
+    let req = json!({
+        "cmd": "call",
+        "server": body.id,
+        "tool": body.tool,
+        "args": body.args,
+    });
+    let home_ask = ui.home.clone();
+    let daemon_reply = blocking(move || service::ask(&home_ask, req)).await?;
+
+    let (ok, raw_output, error) = match daemon_reply {
+        Some(v) => {
+            if v["ok"].as_bool() == Some(true) {
+                let result = &v["result"];
+                let text =
+                    extract_content_text(&result["content"]).unwrap_or_else(|| result.to_string());
+                if result["isError"].as_bool() == Some(true) {
+                    (false, text.clone(), Some(text))
+                } else {
+                    (true, text, None)
+                }
+            } else {
+                let err = v["error"].as_str().unwrap_or("tool call failed").to_owned();
+                (false, String::new(), Some(err))
+            }
+        }
+        None => {
+            let server = config.server(&body.id)?;
+            match downstream::start(&ui.home, &config, &body.id, server, Stderr::Log).await {
+                Ok(running) => {
+                    let params = CallToolRequestParams::new(body.tool.clone())
+                        .with_arguments(body.args.clone());
+                    let res = running.call(params).await;
+                    downstream::stop(running).await;
+                    match res {
+                        Ok(r) => {
+                            let text = r
+                                .content
+                                .iter()
+                                .filter_map(|c| c.as_text().map(|t| t.text.as_str()))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            if r.is_error == Some(true) {
+                                (false, text.clone(), Some(text))
+                            } else {
+                                (true, text, None)
+                            }
+                        }
+                        Err(e) => (false, String::new(), Some(format!("{e:#}"))),
+                    }
+                }
+                Err(e) => (false, String::new(), Some(format!("{e:#}"))),
+            }
+        }
+    };
+
+    let output = match serde_json::from_str::<Value>(&raw_output) {
+        Ok(parsed) => serde_json::to_string_pretty(&parsed).unwrap_or(raw_output),
+        Err(_) => raw_output,
+    };
+    let ms = started.elapsed().as_millis() as u64;
+    let chars = output.len();
+    let approx_tokens = chars.div_ceil(4);
+    let mut reply = json!({
+        "ok": ok,
+        "ms": ms,
+        "chars": chars,
+        "approx_tokens": approx_tokens,
+        "output": output,
+    });
+    if let Some(err) = error {
+        reply["error"] = Value::String(err);
+    }
+    Ok(Json(reply))
+}
+
+fn extract_content_text(content: &Value) -> Option<String> {
+    let items = content.as_array()?;
+    let texts: Vec<&str> = items
+        .iter()
+        .filter_map(|item| item.get("text").and_then(Value::as_str))
+        .collect();
+    if texts.is_empty() {
+        None
+    } else {
+        Some(texts.join("\n"))
+    }
+}
+
+#[derive(Deserialize)]
+struct IdOnly {
+    id: String,
+}
+
+async fn connect_link(State(ui): Shared, Json(body): Json<IdOnly>) -> Reply {
+    let home = ui.home.clone();
+    let id = body.id.clone();
+    let (server, app) = blocking(move || {
+        let config = Config::load(&home)?;
+        let server = config
+            .servers
+            .get(&id)
+            .with_context(|| format!("no app called {id}"))?
+            .clone();
+        anyhow::ensure!(
+            server.uses_browser(),
+            "{id} does not use browser OAuth sign-in"
+        );
+        let app = match server.oauth.as_ref().and_then(|o| o.client.as_deref()) {
+            Some(reference) => {
+                let vault = Vault::open(&home)?;
+                let resolved = config::resolve(reference, &vault.data.secrets)?;
+                Some(login::App::parse(&resolved)?)
+            }
+            None => None,
+        };
+        Ok((server, app))
+    })
+    .await?;
+
+    let pending = login::start_connect_link(&ui.home, &body.id, &server, app).await?;
+    Ok(Json(json!({
+        "url": pending.url,
+        "expires_in_secs": pending.expires_in_secs,
+    })))
+}
+
+async fn agents_list(State(ui): Shared) -> Reply {
+    let home = ui.home.clone();
+    blocking(move || {
+        let gw_command = std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "gw".to_owned());
+        let agents = agents::inspect(&home);
+        Ok(Json(json!({
+            "gw_command": gw_command,
+            "agents": agents,
+        })))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct AgentConnect {
+    name: String,
+    #[serde(default)]
+    remove: bool,
+}
+
+async fn agents_connect(State(ui): Shared, Json(body): Json<AgentConnect>) -> Reply {
+    let home = ui.home.clone();
+    blocking(move || {
+        agents::connect_one(&home, &body.name, body.remove)?;
+        Ok(Json(json!({"ok": true})))
+    })
+    .await
+}
+
+async fn agents_fix_conflicts(State(ui): Shared) -> Reply {
+    let home = ui.home.clone();
+    blocking(move || {
+        let fixed = agents::fix_conflicts(&home)?;
+        Ok(Json(json!({"fixed": fixed})))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct AgentImport {
+    name: String,
+    url: Option<String>,
+    command: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+}
+
+async fn agents_import(State(ui): Shared, Json(body): Json<AgentImport>) -> Reply {
+    if !config::valid_id(&body.name) {
+        return Err(Fail(
+            StatusCode::BAD_REQUEST,
+            format!("invalid server name {:?}", body.name),
+        ));
+    }
+    if let Some(url) = body.url {
+        if !url.starts_with("https://") {
+            return Err(Fail(
+                StatusCode::BAD_REQUEST,
+                "only https:// URLs can be imported from the UI".into(),
+            ));
+        }
+        let id = spawn_job(&ui, vec!["add".into(), body.name, url])?;
+        return Ok(Json(json!({"id": id})));
+    }
+    if let Some(cmd) = body.command {
+        let full = if body.args.is_empty() {
+            format!("gw add {} -- {}", body.name, cmd)
+        } else {
+            format!("gw add {} -- {} {}", body.name, cmd, body.args.join(" "))
+        };
+        return Err(Fail(
+            StatusCode::BAD_REQUEST,
+            format!("for security, add local commands in your terminal: {full}"),
+        ));
+    }
+    Err(Fail(
+        StatusCode::BAD_REQUEST,
+        "provide a url or command".into(),
+    ))
+}
+
+#[derive(Deserialize)]
+struct PluginInstall {
+    from: String,
+    app: Option<String>,
+}
+
+async fn plugin_install(State(ui): Shared, Json(body): Json<PluginInstall>) -> Reply {
+    let bundle = packs::inspect_plugin(&body.from).await?;
+    let installed = packs::install_plugin_skills(&ui.home, &body.from, body.app.as_deref()).await?;
+    Ok(Json(json!({
+        "name": bundle.name,
+        "installed_skills": installed,
+        "servers": bundle.servers,
+    })))
+}
+
+#[derive(Deserialize)]
 struct Run {
     args: Vec<String>,
 }
@@ -683,7 +1154,7 @@ fn allowed(args: &[String]) -> bool {
         }
         ["add", name, "--account", account] => config::valid_id(name) && config::valid_id(account),
         ["add", name, url] => config::valid_id(name) && url.starts_with("https://") && word(url),
-        ["stop"] | ["skills", "update"] => true,
+        ["stop"] | ["skills", "update"] | ["agents"] => true,
         ["secret", "set" | "rm", name] => word(name) && !name.contains('/'),
         ["skills", "add", from] => {
             from.split('/').count() <= 2 && from.split('/').all(config::valid_id)
@@ -692,15 +1163,9 @@ fn allowed(args: &[String]) -> bool {
     }
 }
 
-async fn run_start(State(ui): Shared, Json(body): Json<Run>) -> Reply {
-    if !allowed(&body.args) {
-        return Err(Fail(
-            StatusCode::FORBIDDEN,
-            "not something the page can run".into(),
-        ));
-    }
+fn spawn_job(ui: &Arc<Ui>, args: Vec<String>) -> Result<usize, Fail> {
     let job = Arc::new(Mutex::new(Job {
-        cmd: format!("gw {}", body.args.join(" ")),
+        cmd: format!("gw {}", args.join(" ")),
         ..Job::default()
     }));
     let id = {
@@ -710,7 +1175,7 @@ async fn run_start(State(ui): Shared, Json(body): Json<Run>) -> Reply {
     };
     let mut child =
         tokio::process::Command::new(std::env::current_exe().map_err(anyhow::Error::from)?)
-            .args(&body.args)
+            .args(&args)
             .env("GW_HOME", ui.home.root())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -747,6 +1212,17 @@ async fn run_start(State(ui): Shared, Json(body): Json<Run>) -> Reply {
         job.done = true;
         job.ok = ok;
     });
+    Ok(id)
+}
+
+async fn run_start(State(ui): Shared, Json(body): Json<Run>) -> Reply {
+    if !allowed(&body.args) {
+        return Err(Fail(
+            StatusCode::FORBIDDEN,
+            "not something the page can run".into(),
+        ));
+    }
+    let id = spawn_job(&ui, body.args)?;
     Ok(Json(json!({"id": id})))
 }
 
@@ -774,6 +1250,7 @@ mod tests {
         assert!(ok(&["add", "thing", "https://example.com/mcp"]));
         assert!(ok(&["skills", "add", "notion/meeting-prep"]));
         assert!(ok(&["secret", "set", "youtube_key"]));
+        assert!(ok(&["agents"]));
         assert!(!ok(&["add", "x", "--", "sh", "-c", "boom"]));
         assert!(!ok(&["add", "x", "http://plain.example"]));
         assert!(!ok(&["secret", "get", "k"]));
@@ -781,5 +1258,26 @@ mod tests {
         assert!(!ok(&["skills", "add", "owner/repo/extra"]));
         assert!(!ok(&["agents", "--remove"]));
         assert!(same(b"abc", b"abc") && !same(b"abc", b"abd") && !same(b"ab", b"abc"));
+    }
+
+    #[test]
+    fn server_change_deserializes_nullable_max_response_chars_and_agents() {
+        let omitted: ServerChange = serde_json::from_str(r#"{"id":"gmail"}"#).unwrap();
+        assert!(omitted.max_response_chars.is_none());
+
+        let nulled: ServerChange =
+            serde_json::from_str(r#"{"id":"gmail","max_response_chars":null}"#).unwrap();
+        assert_eq!(nulled.max_response_chars, Some(Value::Null));
+
+        let set: ServerChange = serde_json::from_str(
+            r#"{"id":"gmail","identity":"me@example.com","max_response_chars":8000,"agents":{"claude-code":{"enabled":true,"mode":"dialog","allow":["send_reply"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(set.identity.as_deref(), Some("me@example.com"));
+        assert_eq!(set.max_response_chars, Some(json!(8000)));
+        assert_eq!(
+            set.agents.as_ref().unwrap()["claude-code"].enabled,
+            Some(true)
+        );
     }
 }

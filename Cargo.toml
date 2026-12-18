@@ -14,6 +14,10 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive"] }
 dirs = "7.0.0"
+flate2 = "1"
+semver = "1"
+sha2 = "0.10"
+tempfile = "3"
 http = "1"
 keyring-core = "1.1.0"
 process-wrap = { version = "11", default-features = false, features = ["tokio1", "process-group"] }

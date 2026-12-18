@@ -13,10 +13,14 @@ const SECRET_PREFIX: &str = "secret:";
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
-    /// Stop a server after this long without a call.
+    /// Stop a local server after this long without a call.
     pub idle_minutes: u64,
+    /// Stop a remote HTTP server after this long without a call.
+    pub remote_idle_minutes: u64,
     /// Exit the whole service after this long with no clients connected.
     pub exit_minutes: u64,
+    /// Maximum characters returned from a single tool call before truncating.
+    pub max_response_chars: usize,
     /// What write tools do when they have no rule of their own.
     pub confirm: ConfirmMode,
     /// When agents should reach for gw.
@@ -30,7 +34,9 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             idle_minutes: 10,
+            remote_idle_minutes: 60,
             exit_minutes: 15,
+            max_response_chars: 16_000,
             confirm: ConfirmMode::Deny,
             use_when: UseWhen::Asked,
             path: Vec::new(),
@@ -82,8 +88,15 @@ impl UseWhen {
 #[serde(deny_unknown_fields, default)]
 pub struct Server {
     pub enabled: Option<bool>,
+    /// Optional presentation metadata shared by accounts of an app.
+    pub display_name: Option<String>,
+    pub description: Option<String>,
+    pub icon_url: Option<String>,
     /// What the person calls this account (`work`), when an app has several.
     pub alias: Option<String>,
+    /// Human account identifier (e.g. `aymendnb@gmail.com` or workspace name).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
     /// The account used when an agent doesn't say which.
     pub default: Option<bool>,
     /// Skill file to use; defaults to the server's own name.
@@ -108,10 +121,26 @@ pub struct Server {
     pub allow: Vec<String>,
     pub confirm: Vec<String>,
     pub deny: Vec<String>,
+    /// Per-agent policy overrides, keyed by client name (e.g. `claude-code`, `cursor`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub agents: BTreeMap<String, AgentPolicy>,
 
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_response_chars: Option<usize>,
     pub start_timeout_secs: Option<u64>,
     pub call_timeout_secs: Option<u64>,
     pub auth: Option<Auth>,
+}
+
+/// Per-agent overrides for a single server.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AgentPolicy {
+    pub enabled: Option<bool>,
+    pub mode: Option<ConfirmMode>,
+    pub allow: Vec<String>,
+    pub confirm: Vec<String>,
+    pub deny: Vec<String>,
 }
 
 /// Extras for browser sign-in to a remote server.
@@ -454,5 +483,56 @@ mod tests {
         ] {
             assert!(Config::parse(bad).is_err(), "should reject: {bad}");
         }
+    }
+
+    #[test]
+    fn parses_new_fields_and_agent_policies() {
+        let def = Config::default();
+        assert_eq!(def.remote_idle_minutes, 60);
+        assert_eq!(def.max_response_chars, 16_000);
+
+        let c = Config::parse(
+            r#"
+            remote_idle_minutes = 90
+            max_response_chars = 32000
+
+            [servers.gmail]
+            url = "https://gmailmcp.googleapis.com/mcp/v1"
+            identity = "aymendnb@gmail.com"
+            max_response_chars = 8000
+
+            [servers.gmail.agents.claude-code]
+            enabled = true
+            mode = "dialog"
+            allow = ["create_draft"]
+            confirm = ["send_*"]
+            deny = ["delete_*"]
+
+            [servers.gmail.agents.cursor]
+            enabled = false
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(c.remote_idle_minutes, 90);
+        assert_eq!(c.max_response_chars, 32_000);
+        let gmail = &c.servers["gmail"];
+        assert_eq!(gmail.identity.as_deref(), Some("aymendnb@gmail.com"));
+        assert_eq!(gmail.max_response_chars, Some(8_000));
+        let claude = &gmail.agents["claude-code"];
+        assert_eq!(claude.enabled, Some(true));
+        assert_eq!(claude.mode, Some(ConfirmMode::Dialog));
+        assert_eq!(claude.allow, ["create_draft"]);
+        assert_eq!(claude.confirm, ["send_*"]);
+        assert_eq!(claude.deny, ["delete_*"]);
+        assert_eq!(gmail.agents["cursor"].enabled, Some(false));
+
+        // Unknown field inside AgentPolicy is rejected.
+        assert!(
+            Config::parse(
+                "[servers.a]\nurl = \"https://a.com\"\n[servers.a.agents.claude]\nunknown = 1"
+            )
+            .is_err()
+        );
     }
 }

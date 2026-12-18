@@ -3,13 +3,16 @@
 //! The tokens go straight into the vault and are only ever held in memory, so there is
 //! no helper process and no token file.
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use base64::Engine;
 use rmcp::transport::auth::{
-    AuthClient, AuthError, AuthorizationManager, CredentialStore, OAuthClientConfig,
-    StoredCredentials,
+    AuthClient, AuthError, AuthorizationManager, CredentialRefreshGuard, CredentialStore,
+    OAuthClientConfig, StoredCredentials,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -20,9 +23,51 @@ use url::Url;
 use crate::config::Server;
 use crate::home::GwHome;
 use crate::human;
+use crate::index::Index;
 use crate::vault::Vault;
 
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
+const REFRESH_WINDOW_SECS: u64 = 300;
+
+/// Process-global per-server refresh locks so concurrent sessions never race on OAuth refreshes.
+static REFRESH_LOCKS: LazyLock<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+    LazyLock::new(Default::default);
+
+fn refresh_lock(id: &str) -> Arc<Mutex<()>> {
+    REFRESH_LOCKS
+        .lock()
+        .unwrap()
+        .entry(id.to_owned())
+        .or_default()
+        .clone()
+}
+
+struct ActiveConnect {
+    url: String,
+    expires_at: Instant,
+}
+
+static PENDING_CONNECTS: LazyLock<std::sync::Mutex<HashMap<String, ActiveConnect>>> =
+    LazyLock::new(Default::default);
+
+/// An active in-chat OAuth connect link waiting for the user in the background.
+#[derive(Debug, Clone)]
+pub struct PendingConnect {
+    pub url: String,
+    pub expires_in_secs: u64,
+}
+
+/// Summary of a stored OAuth login's health and metadata.
+#[derive(Debug, Clone, Default)]
+pub struct LoginHealth {
+    #[allow(dead_code)]
+    pub connected: bool,
+    pub expired: bool,
+    pub warning: Option<String>,
+    pub expires_at: Option<u64>,
+    pub has_refresh_token: bool,
+    pub scopes: Vec<String>,
+}
 
 /// A signed-in account, as kept in the vault.
 #[derive(Clone, Serialize, Deserialize)]
@@ -72,6 +117,7 @@ struct VaultLogin {
     home: GwHome,
     id: String,
     login: Mutex<Login>,
+    acquire_guard: bool,
 }
 
 fn store_error(e: impl std::fmt::Display) -> AuthError {
@@ -105,6 +151,14 @@ impl CredentialStore for VaultLogin {
         self.login.lock().await.credentials = None;
         Ok(())
     }
+
+    async fn acquire_refresh_guard(&self) -> Result<Option<CredentialRefreshGuard>, AuthError> {
+        if !self.acquire_guard {
+            return Ok(None);
+        }
+        let guard = refresh_lock(&self.id).lock_owned().await;
+        Ok(Some(CredentialRefreshGuard::new(guard)))
+    }
 }
 
 /// An HTTP client that adds the login's token to each request, refreshing as needed.
@@ -121,6 +175,7 @@ pub async fn client(
         home: home.clone(),
         id: id.to_owned(),
         login: Mutex::new(login),
+        acquire_guard: true,
     });
     if !manager.initialize_from_store().await? {
         bail!("{id} needs signing in again: run `gw auth {id}`");
@@ -128,6 +183,70 @@ pub async fn client(
     // Again, now with the client secret.
     manager.configure_client(config)?;
     Ok(AuthClient::new(reqwest::Client::new(), manager))
+}
+
+/// Proactively refresh a stored OAuth access token when it is within 5 minutes of expiry
+/// (or expired) and a valid refresh token is available. Returns `true` if refreshed.
+pub async fn refresh_if_needed(home: &GwHome, id: &str, url: &str) -> Result<bool> {
+    let _guard = refresh_lock(id).lock_owned().await;
+    let stored = {
+        let (home, id) = (home.clone(), id.to_owned());
+        tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+            Ok(Vault::open(&home)?.data.logins.remove(&id))
+        })
+        .await??
+    };
+    let Some(login_json) = stored else {
+        return Ok(false);
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&login_json) else {
+        return Ok(false);
+    };
+    let creds = &val["credentials"];
+    let Some(tokens) = creds.get("token_response").filter(|t| t.is_object()) else {
+        return Ok(false);
+    };
+    let has_refresh = tokens
+        .get("refresh_token")
+        .is_some_and(|r| !r.is_null() && r.as_str().is_none_or(|s| !s.is_empty()));
+    if !has_refresh {
+        return Ok(false);
+    }
+    let Some(received) = creds["token_received_at"].as_u64() else {
+        return Ok(false);
+    };
+    // If the refresh token itself has already expired, we cannot refresh.
+    if let Some(refresh_life) = tokens["refresh_token_expires_in"].as_u64()
+        && received.saturating_add(refresh_life) <= now
+    {
+        return Ok(false);
+    }
+    let Some(expires_in) = tokens["expires_in"].as_u64() else {
+        return Ok(false);
+    };
+    let remaining = received.saturating_add(expires_in).saturating_sub(now);
+    if remaining > REFRESH_WINDOW_SECS {
+        return Ok(false);
+    }
+
+    let login: Login = serde_json::from_str(&login_json).context("stored login is corrupt")?;
+    let config = app_config(&login);
+    let mut manager = AuthorizationManager::new(url).await?;
+    manager.set_credential_store(VaultLogin {
+        home: home.clone(),
+        id: id.to_owned(),
+        login: Mutex::new(login),
+        acquire_guard: false,
+    });
+    if !manager.initialize_from_store().await? {
+        return Ok(false);
+    }
+    manager.configure_client(config)?;
+    manager.refresh_token().await?;
+    Ok(true)
 }
 
 fn app_config(login: &Login) -> OAuthClientConfig {
@@ -138,8 +257,20 @@ fn app_config(login: &Login) -> OAuthClientConfig {
     }
 }
 
-/// Open the browser, wait for the person to sign in, keep the tokens.
-pub async fn sign_in(home: &GwHome, id: &str, server: &Server, app: Option<App>) -> Result<()> {
+struct PreparedOauth {
+    listener: TcpListener,
+    listener6: Option<TcpListener>,
+    port: u16,
+    manager: AuthorizationManager,
+    auth_url: Url,
+}
+
+async fn prepare_oauth(
+    home: &GwHome,
+    id: &str,
+    server: &Server,
+    app: Option<App>,
+) -> Result<PreparedOauth> {
     let url = server.url.as_deref().context("not a remote server")?;
     let oauth = server.oauth.clone().unwrap_or_default();
 
@@ -190,6 +321,7 @@ pub async fn sign_in(home: &GwHome, id: &str, server: &Server, app: Option<App>)
         home: home.clone(),
         id: id.to_owned(),
         login: Mutex::new(login),
+        acquire_guard: true,
     });
 
     let mut page = Url::parse(&manager.get_authorization_url(&scopes).await?)?;
@@ -199,7 +331,25 @@ pub async fn sign_in(home: &GwHome, id: &str, server: &Server, app: Option<App>)
             .append_pair("access_type", "offline")
             .append_pair("prompt", "select_account consent");
     }
-    let callback = human::with_link(&format!("Sign in to {id}"), page.as_str(), async {
+    Ok(PreparedOauth {
+        listener,
+        listener6,
+        port,
+        manager,
+        auth_url: page,
+    })
+}
+
+/// Open the browser, wait for the person to sign in, keep the tokens.
+pub async fn sign_in(home: &GwHome, id: &str, server: &Server, app: Option<App>) -> Result<()> {
+    let PreparedOauth {
+        listener,
+        listener6,
+        manager,
+        auth_url,
+        ..
+    } = prepare_oauth(home, id, server, app).await?;
+    let callback = human::with_link(&format!("Sign in to {id}"), auth_url.as_str(), async {
         let callback = wait_for_callback(listener, listener6);
         match tokio::time::timeout(SIGN_IN_TIMEOUT, callback).await {
             Ok(callback) => callback,
@@ -216,7 +366,219 @@ pub async fn sign_in(home: &GwHome, id: &str, server: &Server, app: Option<App>)
         .exchange_code_for_token_with_issuer(&code, &state, issuer.as_deref())
         .await
         .context("finishing the sign-in")?;
+    Index::clear_problem(home, id);
+    save_identity_from_vault(home, id).await;
     Ok(())
+}
+
+/// Start a background OAuth listener and return a short local link the user can click in chat.
+/// Does NOT auto-open the browser. Repeated calls within the 5-minute window reuse the active link.
+pub async fn start_connect_link(
+    home: &GwHome,
+    id: &str,
+    server: &Server,
+    app: Option<App>,
+) -> Result<PendingConnect> {
+    {
+        let mut pending = PENDING_CONNECTS.lock().unwrap();
+        let now = Instant::now();
+        if let Some(active) = pending.get(id) {
+            if active.expires_at > now {
+                return Ok(PendingConnect {
+                    url: active.url.clone(),
+                    expires_in_secs: active.expires_at.saturating_duration_since(now).as_secs(),
+                });
+            }
+            pending.remove(id);
+        }
+    }
+
+    let PreparedOauth {
+        listener,
+        listener6,
+        port,
+        manager,
+        auth_url,
+    } = prepare_oauth(home, id, server, app).await?;
+
+    let nonce = random_nonce_hex();
+    let connect_path = format!("/connect/{nonce}");
+    let connect_url = format!("http://127.0.0.1:{port}{connect_path}");
+    let expires_at = Instant::now() + SIGN_IN_TIMEOUT;
+
+    PENDING_CONNECTS.lock().unwrap().insert(
+        id.to_owned(),
+        ActiveConnect {
+            url: connect_url.clone(),
+            expires_at,
+        },
+    );
+
+    let bg_home = home.clone();
+    let bg_id = id.to_owned();
+    let bg_url = connect_url.clone();
+    let auth_url_str = auth_url.to_string();
+
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(
+            SIGN_IN_TIMEOUT,
+            serve_connect_link(
+                &bg_home,
+                &bg_id,
+                listener,
+                listener6,
+                &connect_path,
+                &auth_url_str,
+                manager,
+            ),
+        )
+        .await;
+        let mut pending = PENDING_CONNECTS.lock().unwrap();
+        if pending.get(&bg_id).is_some_and(|a| a.url == bg_url) {
+            pending.remove(&bg_id);
+        }
+    });
+
+    Ok(PendingConnect {
+        url: connect_url,
+        expires_in_secs: SIGN_IN_TIMEOUT.as_secs(),
+    })
+}
+
+async fn serve_connect_link(
+    home: &GwHome,
+    id: &str,
+    v4: TcpListener,
+    v6: Option<TcpListener>,
+    connect_path: &str,
+    auth_url: &str,
+    manager: AuthorizationManager,
+) {
+    loop {
+        let stream = match &v6 {
+            Some(v6) => tokio::select! {
+                conn = v4.accept() => conn,
+                conn = v6.accept() => conn,
+            },
+            None => v4.accept().await,
+        };
+        let Ok((stream, _)) = stream else {
+            break;
+        };
+        let handled = tokio::time::timeout(
+            Duration::from_secs(10),
+            handle_connect_request(stream, connect_path, auth_url, id, &manager),
+        )
+        .await;
+        if let Ok(Ok(true)) = handled {
+            Index::clear_problem(home, id);
+            save_identity_from_vault(home, id).await;
+            break;
+        }
+    }
+}
+
+/// Returns `Ok(true)` once the OAuth callback completed (success or refusal).
+async fn handle_connect_request(
+    stream: TcpStream,
+    connect_path: &str,
+    auth_url: &str,
+    id: &str,
+    manager: &AuthorizationManager,
+) -> Result<bool> {
+    let mut stream = BufReader::new(stream);
+    let mut line = String::new();
+    stream.read_line(&mut line).await?;
+    let path = line.split(' ').nth(1).unwrap_or("/");
+    let url = Url::parse("http://localhost")?.join(path)?;
+    if url.path() == connect_path {
+        let reply = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {auth_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        stream.get_mut().write_all(reply.as_bytes()).await?;
+        stream.get_mut().shutdown().await?;
+        return Ok(false);
+    }
+    let get = |key: &str| {
+        url.query_pairs()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.into_owned())
+    };
+    let (done, status, text) = match (url.path(), get("code"), get("state"), get("error")) {
+        ("/callback", Some(code), Some(state), _) => {
+            let issuer = get("iss");
+            match manager
+                .exchange_code_for_token_with_issuer(&code, &state, issuer.as_deref())
+                .await
+            {
+                Ok(_) => (
+                    true,
+                    "200 OK",
+                    format!(
+                        "Connected {id} to gw. You can close this tab and return to your chat."
+                    ),
+                ),
+                Err(_) => (
+                    true,
+                    "200 OK",
+                    format!(
+                        "Could not finish connecting {id}. You can close this tab and try again."
+                    ),
+                ),
+            }
+        }
+        ("/callback", _, _, Some(_)) => (
+            true,
+            "200 OK",
+            "The sign-in did not work. You can close this tab.".to_owned(),
+        ),
+        _ => (false, "404 Not Found", String::new()),
+    };
+    let body = format!(
+        "<!doctype html><meta charset=utf-8><title>gw</title><body style=\"font:18px system-ui;margin:20vh auto;text-align:center\">{text}"
+    );
+    let reply = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.get_mut().write_all(reply.as_bytes()).await?;
+    stream.get_mut().shutdown().await?;
+    Ok(done)
+}
+
+async fn save_identity_from_vault(home: &GwHome, id: &str) {
+    let (home_bg, id_bg) = (home.clone(), id.to_owned());
+    let ident = tokio::task::spawn_blocking(move || -> Option<String> {
+        let vault = Vault::open(&home_bg).ok()?;
+        let json = vault.data.logins.get(&id_bg)?;
+        extract_identity(json)
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(ident) = ident {
+        Index::set_identity(home, id, &ident);
+    }
+}
+
+fn random_nonce_hex() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    if !filled {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        bytes.copy_from_slice(&nanos.to_le_bytes());
+    }
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
 }
 
 struct Callback {
@@ -317,6 +679,114 @@ pub fn expiry_warning(login_json: &str, now: u64) -> Option<String> {
     }
 }
 
+/// Inspect a stored login's health: whether connected, expired, expiry timestamp, refresh
+/// token presence, scopes, and human-readable warning.
+pub fn health(login_json: &str, now: u64) -> LoginHealth {
+    let Ok(login) = serde_json::from_str::<serde_json::Value>(login_json) else {
+        return LoginHealth::default();
+    };
+    let creds = &login["credentials"];
+    let Some(tokens) = creds.get("token_response").filter(|t| t.is_object()) else {
+        return LoginHealth {
+            connected: false,
+            expired: false,
+            warning: Some("not signed in".into()),
+            ..Default::default()
+        };
+    };
+    let has_refresh_token = tokens
+        .get("refresh_token")
+        .is_some_and(|r| !r.is_null() && r.as_str().is_none_or(|s| !s.is_empty()));
+    let received = creds["token_received_at"].as_u64();
+    let lifetime = if has_refresh_token {
+        tokens["refresh_token_expires_in"].as_u64()
+    } else {
+        tokens["expires_in"].as_u64()
+    };
+    let expires_at = received.zip(lifetime).map(|(r, l)| r.saturating_add(l));
+    let expired = expires_at.is_some_and(|exp| exp <= now);
+    let scopes = extract_scopes(creds, tokens);
+    LoginHealth {
+        connected: true,
+        expired,
+        warning: expiry_warning(login_json, now),
+        expires_at,
+        has_refresh_token,
+        scopes,
+    }
+}
+
+fn extract_scopes(creds: &serde_json::Value, tokens: &serde_json::Value) -> Vec<String> {
+    if let Some(s) = tokens["scope"].as_str() {
+        return s.split_whitespace().map(str::to_owned).collect();
+    }
+    for arr in [tokens.get("scopes"), creds.get("granted_scopes")] {
+        if let Some(items) = arr.and_then(|v| v.as_array()) {
+            let scopes: Vec<String> = items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            if !scopes.is_empty() {
+                return scopes;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Best-effort extraction of a human-readable account identity (email or workspace name)
+/// from a stored OAuth login JSON. Never panics, never logs tokens.
+pub fn extract_identity(login_json: &str) -> Option<String> {
+    let login: serde_json::Value = serde_json::from_str(login_json).ok()?;
+    let tokens = login["credentials"]
+        .get("token_response")
+        .filter(|t| t.is_object())?;
+
+    // 1. JWT id_token payload (email / preferred_username / name).
+    let id_token = tokens
+        .get("id_token")
+        .or_else(|| tokens.get("extra_fields").and_then(|e| e.get("id_token")))
+        .and_then(|v| v.as_str());
+    if let Some(jwt) = id_token
+        && let Some(payload) = jwt.split('.').nth(1)
+        && let Ok(bytes) =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('='))
+        && let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&bytes)
+    {
+        for key in ["email", "preferred_username", "name"] {
+            if let Some(val) = non_empty_str(&claims[key]) {
+                return Some(val);
+            }
+        }
+    }
+
+    // 2. Direct token_response fields (Notion, Slack, generic OAuth providers).
+    let roots = [Some(tokens), tokens.get("extra_fields")];
+    for root in roots.into_iter().flatten() {
+        let candidates = [
+            &root["owner"]["user"]["person"]["email"],
+            &root["workspace_name"],
+            &root["email"],
+            &root["account_email"],
+            &root["user"]["email"],
+            &root["team"]["name"],
+        ];
+        for candidate in candidates {
+            if let Some(val) = non_empty_str(candidate) {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn non_empty_str(v: &serde_json::Value) -> Option<String> {
+    v.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 fn human_span(secs: u64) -> String {
     let plural = |n: u64, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
     match secs {
@@ -381,5 +851,87 @@ mod tests {
         );
         let none = serde_json::json!({"client_id": "c", "credentials": null}).to_string();
         assert_eq!(warn(&none, 0).unwrap(), "not signed in");
+
+        // LoginHealth check.
+        let h = health(&week, 1000 + 7 * day);
+        assert!(h.connected);
+        assert!(h.expired);
+        assert!(h.has_refresh_token);
+        assert_eq!(h.expires_at, Some(1000 + 7 * day));
+
+        let with_scopes = login(serde_json::json!({
+            "access_token": "a",
+            "token_type": "bearer",
+            "expires_in": 3600,
+            "refresh_token": "r",
+            "scope": "openid email profile"
+        }));
+        let h = health(&with_scopes, 1100);
+        assert!(h.connected);
+        assert!(!h.expired);
+        assert_eq!(h.scopes, vec!["openid", "email", "profile"]);
+    }
+
+    #[test]
+    fn extracts_identity_from_jwt_and_provider_fields() {
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"sub":"123","email":"aymendnb@gmail.com","name":"Aymen"}"#);
+        let jwt = format!("{header}.{payload}.sig");
+        let google_login = serde_json::json!({
+            "client_id": "c",
+            "credentials": {
+                "client_id": "c",
+                "token_response": {
+                    "access_token": "tok",
+                    "id_token": jwt
+                }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            extract_identity(&google_login).as_deref(),
+            Some("aymendnb@gmail.com")
+        );
+
+        let notion_login = serde_json::json!({
+            "client_id": "c",
+            "credentials": {
+                "client_id": "c",
+                "token_response": {
+                    "access_token": "tok",
+                    "workspace_name": "Acme HQ",
+                    "owner": {
+                        "user": {
+                            "person": { "email": "alice@acme.io" }
+                        }
+                    }
+                }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            extract_identity(&notion_login).as_deref(),
+            Some("alice@acme.io")
+        );
+
+        let workspace_only = serde_json::json!({
+            "client_id": "c",
+            "credentials": {
+                "client_id": "c",
+                "token_response": {
+                    "access_token": "tok",
+                    "workspace_name": "Acme HQ"
+                }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            extract_identity(&workspace_only).as_deref(),
+            Some("Acme HQ")
+        );
+
+        assert_eq!(extract_identity("not json"), None);
     }
 }

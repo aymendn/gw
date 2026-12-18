@@ -90,6 +90,14 @@ server = { url = "https://ai.todoist.net/mcp" }
 title = "ClickUp"
 about = "Boards, tasks and docs"
 tags = "project tasks tickets"
+featured_tools = [
+  "clickup_search",
+  "clickup_get_workspace_hierarchy",
+  "clickup_get_task",
+  "clickup_get_list",
+  "clickup_create_task",
+  "clickup_update_task",
+]
 server = { url = "https://mcp.clickup.com/mcp" }
 
 [linear]
