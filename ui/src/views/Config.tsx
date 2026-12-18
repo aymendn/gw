@@ -13,7 +13,7 @@ import {
   type UseWhen,
 } from "@/api";
 import { cn } from "@/lib/utils";
-import { go } from "@/router";
+import { go, useRoute } from "@/router";
 import { Card, Dot, Label } from "@/components/ui/section";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -22,10 +22,13 @@ import { Code } from "@/components/code";
 import { Dialog } from "@/components/ui/dialog";
 import { dotOf } from "@/api";
 
-type Tab = "code" | "configuration";
+import Keys from "./Keys";
+import { KeyRound } from "lucide-react";
+type Tab = "keys" | "code" | "configuration";
 
-export default function Config() {
-  const [tab, setTab] = useState<Tab>("code");
+export default function Config({ secrets }: { secrets: boolean }) {
+  const route = useRoute();
+  const tab: Tab = secrets || route[1] === "keys" ? "keys" : route[1] === "code" ? "code" : "configuration";
   const { data } = useApi<{ text: string }>("/config");
   const { data: settings } = useApi<Settings>("/settings");
   const { data: state } = useApi<State>("/state");
@@ -95,8 +98,9 @@ export default function Config() {
     if (next === tab) return;
     if (tab === "code" && dirty.current) {
       await save();
+      if (dirty.current) return;
     }
-    setTab(next);
+    go(next === "configuration" ? "config" : "config/" + next);
   };
 
   const updateSettings = async (change: Partial<Settings>) => {
@@ -169,12 +173,13 @@ export default function Config() {
         <div
           role="tablist"
           aria-label="Config view"
-          className="inline-flex gap-0.5 rounded-xl bg-default-100 p-[3px]"
+          className="inline-flex shrink-0 gap-0.5 rounded-xl bg-default-100 p-[3px]"
         >
           {(
             [
-              ["code", "Code", Code2],
               ["configuration", "Configuration", SlidersHorizontal],
+              ["code", "Code", Code2],
+              ["keys", "Secrets", KeyRound],
             ] as const
           ).map(([id, label, Icon]) => {
             const active = tab === id;
@@ -185,7 +190,7 @@ export default function Config() {
                 aria-selected={active}
                 onClick={() => switchTab(id)}
                 className={cn(
-                  "flex h-7 items-center gap-1.5 rounded-[9px] px-3 text-[12px] font-medium transition-colors",
+                  "flex h-7 items-center gap-1.5 rounded-[9px] px-2 sm:px-3 text-[12px] font-medium transition-colors",
                   active
                     ? "bg-content1 text-foreground shadow-card dark:bg-default-300/70"
                     : "text-default-500 hover:text-foreground",
@@ -208,7 +213,9 @@ export default function Config() {
         </span>
       </div>
 
-      {tab === "code" ? (
+      {tab === "keys" ? (
+        <Keys />
+      ) : tab === "code" ? (
         <Card className="flex h-[calc(100dvh-160px)] min-h-80 flex-col">
           <div className="flex h-10 shrink-0 items-center gap-2 border-b border-divider px-4 font-mono text-[11.5px]">
             <span className="text-default-500">~/.gw/</span>config.toml
@@ -250,14 +257,14 @@ export default function Config() {
                 <div className="min-w-0 flex-1">
                   <div className="text-[13px] font-medium">When agents use gw</div>
                   <p className="mt-0.5 text-[12px] text-default-500">
-                    {useWhen === "relevant"
-                      ? "Auto-triggered whenever a request needs one of your apps. Agents see your app list up front."
-                      : (
-                        <>
-                          Explicit only: agents use gw when you mention it, e.g.{" "}
-                          <span className="font-mono">"gw: what's on my list?"</span>
-                        </>
-                      )}
+                    {useWhen === "relevant" ? (
+                      "Auto-triggered whenever a request needs one of your apps. Agents see your app list up front."
+                    ) : (
+                      <>
+                        Explicit only: agents use gw when you mention it, e.g.{" "}
+                        <span className="font-mono">"gw: what's on my list?"</span>
+                      </>
+                    )}
                   </p>
                 </div>
                 <div
@@ -295,14 +302,18 @@ export default function Config() {
               <div className="flex flex-wrap items-center justify-between gap-4 px-4 py-3.5">
                 <div className="min-w-0 flex-1">
                   <div className="text-[13px] font-medium">Write tools</div>
-                  <p className={cn("mt-0.5 text-[12px] text-default-500", confirmMode === "off" && "text-danger-ink")}>
+                  <p
+                    className={cn(
+                      "mt-0.5 text-[12px] text-default-500",
+                      confirmMode === "off" && "text-danger-ink",
+                    )}
+                  >
                     {confirmMode === "deny" &&
                       "Read-only: agents only see tools that read. Tools that send, change, or delete are hidden, as if they didn't exist."}
-                    {confirmMode === "dialog" &&
-                      "Ask me on screen before anything is sent, changed, or deleted."}
+                    {confirmMode === "dialog" && "Ask me on screen before anything is sent, changed, or deleted."}
                     {confirmMode === "off" &&
-                      "Auto-accept: write tools run without asking. Agents can send, change, and delete on their own."}
-                    {" "}A tool's own setting (in its app) wins over this.
+                      "Auto-accept: write tools run without asking. Agents can send, change, and delete on their own."}{" "}
+                    A tool's own setting (in its app) wins over this.
                   </p>
                 </div>
                 <div
@@ -352,7 +363,34 @@ export default function Config() {
           </section>
 
           <section>
-            <Label text="service & timeouts" />
+            <Label text="Service & limits" />
+            <Card className="mb-3 divide-y divide-divider">
+              {(
+                [
+                  ["remote_idle_minutes", "Remote idle timeout", "minutes"],
+                  ["max_response_chars", "Max response size", "characters"],
+                ] as const
+              ).map(([field, label, unit]) => (
+                <label key={field} className="flex items-center gap-3 p-4">
+                  <span className="flex-1 font-medium">{label}</span>
+                  <Input
+                    className="w-28"
+                    key={settings?.[field]}
+                    disabled={!settings}
+                    type="number"
+                    min="0"
+                    defaultValue={settings?.[field]}
+                    onBlur={(e) => {
+                      const el = e.currentTarget;
+                      if (el.value && el.validity.valid && el.valueAsNumber !== settings?.[field])
+                        updateSettings({ [field]: el.valueAsNumber });
+                      else el.value = String(settings?.[field]);
+                    }}
+                  />
+                  {unit}
+                </label>
+              ))}
+            </Card>
             <Card className="divide-y divide-divider">
               <div className="flex items-center justify-between gap-4 px-4 py-3.5">
                 <div className="min-w-0 flex-1">
@@ -452,30 +490,20 @@ export default function Config() {
               <Label text="connected apps" count={state.apps.length} />
               <Card className="divide-y divide-divider">
                 {state.apps.map((app) => (
-                  <div
-                    key={app.id}
-                    className="flex items-center gap-3 px-4 py-2.5"
-                  >
+                  <div key={app.id} className="flex items-center gap-3 px-4 py-2.5">
                     <Dot tone={dotOf(app)} />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
-                        <span className="truncate font-mono text-[12.5px] font-medium">
-                          {app.title ?? app.id}
-                        </span>
+                        <span className="truncate font-mono text-[12.5px] font-medium">{app.title ?? app.id}</span>
                         {app.alias && (
                           <span className="rounded-md bg-default-100 px-1.5 py-0.5 font-mono text-[10.5px] text-default-500">
                             {app.alias}
                           </span>
                         )}
                       </div>
-                      {app.about && (
-                        <div className="truncate text-[11.5px] text-default-500">{app.about}</div>
-                      )}
+                      {app.about && <div className="truncate text-[11.5px] text-default-500">{app.about}</div>}
                     </div>
-                    <Switch
-                      on={app.enabled}
-                      onChange={(enabled) => toggleApp(app.id, enabled)}
-                    />
+                    <Switch on={app.enabled} onChange={(enabled) => toggleApp(app.id, enabled)} />
                     <Button
                       variant="light"
                       size="sm"
@@ -505,7 +533,15 @@ export default function Config() {
 }
 
 /** Auto-accept only after the person says they understand what it does. */
-function AutoAcceptDialog({ open, onClose, onConfirm }: { open: boolean; onClose: () => void; onConfirm: () => void }) {
+function AutoAcceptDialog({
+  open,
+  onClose,
+  onConfirm,
+}: {
+  open: boolean;
+  onClose: () => void;
+  onConfirm: () => void;
+}) {
   const [understood, setUnderstood] = useState(false);
   useEffect(() => {
     if (!open) setUnderstood(false);
@@ -521,14 +557,18 @@ function AutoAcceptDialog({ open, onClose, onConfirm }: { open: boolean; onClose
         </div>
         <div className="mt-4 space-y-2 text-[13px] text-foreground/85">
           <p>
-            Every write tool will run <span className="font-medium text-foreground">without asking you</span>. Agents can
-            send emails, edit or delete documents, post messages, and change data in your apps on their own.
+            Every write tool will run <span className="font-medium text-foreground">without asking you</span>.
+            Agents can send emails, edit or delete documents, post messages, and change data in your apps on their
+            own.
           </p>
           <p>
-            A misled or mistaken agent can do real damage that can't be undone. Tools you set to <span className="font-mono">asks</span>{" "}
-            or <span className="font-mono">off</span> in an app keep that setting.
+            A misled or mistaken agent can do real damage that can't be undone. Tools you set to{" "}
+            <span className="font-mono">asks</span> or <span className="font-mono">off</span> in an app keep that
+            setting.
           </p>
-          <p className="text-default-500">Each app needs your approval again once before it runs with auto-accept on.</p>
+          <p className="text-default-500">
+            Each app needs your approval again once before it runs with auto-accept on.
+          </p>
         </div>
         <label className="mt-5 flex cursor-pointer items-start gap-2.5 rounded-xl bg-danger/10 px-3 py-2.5 text-[12.5px]">
           <input

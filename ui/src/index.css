@@ -6,35 +6,35 @@
 
 /* HeroUI's palette, on a tighter scale. */
 :root {
-  --background: #ffffff;
-  --foreground: #11181c;
+  --background: #fbfbfc;
+  --foreground: #19191d;
   --content1: #ffffff;
   --default-50: #fafafa;
   --default-100: #f4f4f5;
   --default-200: #e4e4e7;
   --default-300: #d4d4d8;
   --default-400: #a1a1aa;
-  --default-500: #71717a;
-  --primary: #006fee;
+  --default-500: #64646e;
+  --primary: #3566cd;
   --primary-foreground: #ffffff;
   --success: #17c964;
-  --success-ink: #12a150;
+  --success-ink: #08784b;
   --warning: #f5a524;
-  --warning-ink: #c4841d;
+  --warning-ink: #925405;
   --danger: #f31260;
   --danger-ink: #f31260;
   --divider: rgb(17 17 17 / 0.08);
-  --shadow: 0 0 1px rgb(0 0 0 / 0.3), 0 2px 10px rgb(0 0 0 / 0.04), 0 0 1px rgb(0 0 0 / 0.1);
+  --shadow: 0 0 0 1px rgb(24 24 27 / 0.09), 0 2px 4px rgb(24 24 27 / 0.035);
   --term: #0b0b0d;
-  --syn-heading: #006fee;
-  --syn-strong: #11181c;
+  --syn-heading: #3566cd;
+  --syn-strong: #19191d;
   --syn-code: #b4610e;
-  --syn-link: #006fee;
+  --syn-link: #3566cd;
   --syn-quote: #71717a;
   --syn-mark: #a1a1aa;
   --syn-key: #7828c8;
-  --syn-string: #12a150;
-  --syn-secret: #c4841d;
+  --syn-string: #08784b;
+  --syn-secret: #925405;
   --syn-number: #c20e4d;
   --syn-comment: #a1a1aa;
   --syn-line: rgb(0 0 0 / 0.025);
@@ -42,27 +42,29 @@
 }
 
 .dark {
-  --background: #000000;
+  color-scheme: dark;
+  --primary: #90b5ff;
+  --background: #09090b;
   --foreground: #ecedee;
-  --content1: #18181b;
+  --content1: #111114;
   --default-50: #0e0e10;
-  --default-100: #1c1c1f;
+  --default-100: #18181c;
   --default-200: #27272a;
   --default-300: #3f3f46;
-  --default-400: #52525b;
+  --default-400: #81818b;
   --default-500: #a1a1aa;
   --success-ink: #45d483;
   --warning-ink: #f7b750;
   --danger-ink: #f54180;
   --divider: rgb(255 255 255 / 0.08);
-  --shadow: 0 0 1px rgb(255 255 255 / 0.12), 0 2px 12px rgb(0 0 0 / 0.5);
+  --shadow: 0 0 0 1px rgb(255 255 255 / 0.095), 0 2px 5px rgb(0 0 0 / 0.18);
   --term: #0b0b0d;
   --syn-heading: #66aaf9;
   --syn-strong: #ffffff;
   --syn-code: #f7b750;
   --syn-link: #66aaf9;
   --syn-quote: #a1a1aa;
-  --syn-mark: #52525b;
+  --syn-mark: #81818b;
   --syn-key: #c9a9e9;
   --syn-string: #74dfa2;
   --syn-secret: #f7b750;
@@ -114,40 +116,127 @@
 }
 
 @keyframes blink {
-  50% { opacity: 0; }
+  50% {
+    opacity: 0;
+  }
 }
 @keyframes fade {
-  from { opacity: 0; }
+  from {
+    opacity: 0;
+  }
 }
 @keyframes fade-out {
-  to { opacity: 0; }
+  to {
+    opacity: 0;
+  }
 }
 @keyframes page {
-  from { opacity: 0; transform: translateY(3px); }
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
 }
 @keyframes view {
-  from { opacity: 0; transform: translateX(10px); }
+  from {
+    opacity: 0;
+    transform: translateX(10px);
+  }
 }
 @keyframes dialog-in {
-  from { opacity: 0; transform: translateY(10px) scale(0.97); }
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.97);
+  }
 }
 @keyframes dialog-out {
-  to { opacity: 0; transform: scale(0.98); }
+  to {
+    opacity: 0;
+    transform: scale(0.98);
+  }
 }
 @keyframes console-in {
-  from { opacity: 0; transform: translateY(12px); }
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
 }
 @media (prefers-reduced-motion: reduce) {
-  *, ::before, ::after { animation-duration: 1ms !important; transition-duration: 1ms !important; }
+  *,
+  ::before,
+  ::after {
+    animation-duration: 1ms !important;
+    transition-duration: 1ms !important;
+  }
 }
 
 @layer base {
-  html { font-size: 13px; scrollbar-gutter: stable; }
+  html {
+    font-size: 14px;
+    scrollbar-gutter: stable;
+  }
   body {
     @apply bg-background text-foreground font-sans antialiased;
     font-feature-settings: "ss01", "cv11";
   }
-  ::selection { background: color-mix(in srgb, var(--primary) 30%, transparent); }
-  :focus-visible { outline: none; }
-  * { scrollbar-width: thin; scrollbar-color: var(--default-300) transparent; }
+  ::selection {
+    background: color-mix(in srgb, var(--primary) 30%, transparent);
+  }
+  button:enabled {
+    cursor: pointer;
+    transition:
+      background-color 140ms,
+      color 140ms,
+      box-shadow 140ms;
+  }
+  button:focus-visible,
+  select:focus-visible,
+  a:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+  }
+  h2 {
+    @apply text-lg font-semibold tracking-tight;
+  }
+  select {
+    @apply bg-default-100 rounded-lg px-2 py-1.5 text-sm;
+  }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--default-300) transparent;
+  }
+}
+
+@layer components {
+  .panel {
+    @apply min-w-0 rounded-2xl bg-content1 p-5 shadow-card;
+  }
+  .muted {
+    @apply text-[13px] leading-relaxed text-default-500;
+  }
+  .line {
+    @apply flex items-center gap-2.5;
+  }
+  .notice {
+    @apply flex flex-wrap items-center gap-3 rounded-xl border border-warning/20 bg-warning/10 p-3 text-sm text-warning-ink;
+  }
+  .segments {
+    @apply flex w-fit max-w-full overflow-x-auto rounded-xl bg-default-100 p-1;
+  }
+  .segments button,
+  .filters button {
+    @apply whitespace-nowrap rounded-lg px-3 py-1.5 text-[12.5px] font-medium text-default-500 hover:text-foreground;
+  }
+  .segments button[aria-pressed="true"] {
+    @apply bg-content1 text-foreground shadow-card dark:bg-default-200;
+  }
+  .filters {
+    @apply flex flex-wrap gap-1;
+  }
+  .filters button {
+    @apply rounded-full hover:bg-default-100;
+  }
+  .filters button[aria-pressed="true"] {
+    @apply bg-foreground text-background;
+  }
 }

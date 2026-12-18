@@ -1,112 +1,215 @@
-import { useEffect, useRef, useState } from "react";
-import { ChevronRight, Plus } from "lucide-react";
-import { dotOf, plural, type AppRow, type State } from "@/api";
+import { useEffect, useState } from "react";
+import { ChevronRight, Plus, Search, ArrowRight } from "lucide-react";
+import { plural, useApi, type AppRow, type State, type CatalogApp } from "@/api";
 import { go } from "@/router";
-import { cn } from "@/lib/utils";
+import { useRun } from "@/run";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
-import { Card, Dot, Empty, Label, Skeleton } from "@/components/ui/section";
+import { Input } from "@/components/ui/input";
+import { Empty, Skeleton } from "@/components/ui/section";
+import AppIcon from "@/components/AppIcon";
 import AppDialog from "./AppDialog";
-import AddDialog from "./AddDialog";
-
-/** Keeps showing the last value while a dialog animates closed. */
-function useLast<T>(value: T | null): T | null {
-  const last = useRef(value);
-  if (value !== null) last.current = value;
-  return last.current;
-}
+import AddDialog, { Custom } from "./AddDialog";
+import { Categories, Reconnect, Status } from "./Shared";
 
 export default function Apps({ state, route }: { state?: State; route: string[] }) {
+  const { data: catalog, error } = useApi<CatalogApp[]>("/catalog");
+  const run = useRun();
+  const [view, set] = useState(0),
+    [query, search] = useState(""),
+    [category, filter] = useState("All");
+  const adding = route[0] === "add",
+    open = !adding && route[0];
+  const groups = new Map<string, AppRow[]>();
   const apps = state?.apps ?? [];
-  const [sel, setSel] = useState(-1);
-  const adding = route[0] === "add";
-  const open = route[0] && !adding ? route[0] : null;
-  const shown = useLast(open);
-  const dialog = adding || open !== null;
-
-  // ↑↓ or j/k to move, Enter to open, a to add.
+  for (const a of apps) {
+    if (!groups.has(a.app)) groups.set(a.app, []);
+    groups.get(a.app)!.push(a);
+  }
+  const matches = (...values: unknown[]) => values.join(" ").toLowerCase().includes(query.trim().toLowerCase());
+  const connected = [...groups.values()].filter((rows) =>
+    rows.some((a) => matches(a.title, a.app, a.id, a.about, a.alias, a.identity)),
+  );
+  const found = catalog?.filter(
+    (a) => (category === "All" || category === a.category) && matches(a.title, a.name, a.tags, a.about),
+  );
+  const popular = ["github", "slack", "gmail", "notion", "linear", "drive", "figma", "calendar"];
+  const preview = catalog
+    ?.filter((a) => !a.added)
+    .sort(
+      (a, b) =>
+        (popular.includes(a.name) ? popular.indexOf(a.name) : 99) -
+        (popular.includes(b.name) ? popular.indexOf(b.name) : 99),
+    )
+    .slice(0, 6);
+  const pick = (a: CatalogApp) => (a.added ? go("apps/add/" + a.name) : run(["add", a.name]));
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (dialog || (e.target as HTMLElement).closest("input, textarea") || e.metaKey || e.ctrlKey) return;
-      if (e.key === "ArrowDown" || e.key === "j") { e.preventDefault(); setSel((s) => Math.min(apps.length - 1, s + 1)); }
-      if (e.key === "ArrowUp" || e.key === "k") { e.preventDefault(); setSel((s) => Math.max(0, s - 1)); }
-      if (e.key === "Enter" && apps[sel]) go(`apps/${apps[sel].id}`);
-      if (e.key === "a") { e.preventDefault(); go("apps/add"); }
+      if (
+        route.length ||
+        e.metaKey ||
+        e.ctrlKey ||
+        e.altKey ||
+        (e.target as HTMLElement).closest("input,textarea,select,[contenteditable]")
+      )
+        return;
+      if (e.key === "a") {
+        e.preventDefault();
+        go("apps/add");
+      }
+      if (!["ArrowDown", "ArrowUp", "j", "k"].includes(e.key)) return;
+      const rows = Array.from(document.querySelectorAll<HTMLElement>("[data-account]"));
+      if (!rows.length) return;
+      const i = rows.indexOf(document.activeElement as HTMLElement);
+      e.preventDefault();
+      rows[Math.max(0, Math.min(rows.length - 1, i + (["j", "ArrowDown"].includes(e.key) ? 1 : -1)))]?.focus();
     };
     addEventListener("keydown", key);
     return () => removeEventListener("keydown", key);
-  }, [apps, sel, dialog]);
-
-  // Apps with several accounts and none picked: agents will have to ask.
-  const undecided = [...new Set(apps.filter((a) => a.accounts > 1).map((a) => a.app))]
-    .filter((app) => !apps.some((a) => a.app === app && a.default));
-
+  }, [route.length]);
   return (
-    <div className="space-y-3">
+    <div className="space-y-5">
+      <div className="line flex-wrap justify-between">
+        <div className="segments">
+          {["Connected", "Discover", "Custom & Plugins"].map((v, i) => (
+            <button
+              key={v}
+              className="max-sm:px-2 max-sm:text-xs"
+              aria-pressed={view === i}
+              onClick={() => {
+                set(i);
+                search("");
+                filter("All");
+              }}
+            >
+              {v} <span className="ml-1 text-default-500">{[groups.size, catalog?.length][i]}</span>
+            </button>
+          ))}
+        </div>
+        <div className="line max-sm:w-full">
+          {view !== 2 && (
+            <label className="relative flex-1">
+              <Search className="absolute left-3 top-2.5 size-4 text-default-500" />
+              <Input
+                placeholder="Search apps"
+                className="bg-content1 pl-9 shadow-card"
+                value={query}
+                onChange={(e) => search(e.target.value)}
+              />
+            </label>
+          )}
+          <Button variant="solid" size="md" onClick={() => go("apps/add")}>
+            <Plus />
+            Add app <kbd className="ml-2 opacity-60">a</kbd>
+          </Button>
+        </div>
+      </div>
       {state?.notices.map((n) => (
-        <div key={n} className="flex items-center gap-2 rounded-xl bg-warning/10 px-3 py-2 font-mono text-[12px] text-warning-ink">
-          <span>!</span>{n}
+        <div key={n} className="notice">
+          {n}
         </div>
       ))}
-      <section>
-        <Label text="connected" count={state ? apps.length : undefined}>
-          <Button variant="light" onClick={() => go("apps/add")}>
-            <Plus />add<kbd className="ml-0.5 font-mono text-[10px] text-default-400">a</kbd>
-          </Button>
-        </Label>
-        <Card>
-          {!state && <Skeleton rows={5} />}
-          {state && apps.length === 0 && (
-            <Empty>
-              Nothing connected yet.{" "}
-              <button className="text-primary hover:underline" onClick={() => go("apps/add")}>Add an app</button>
-            </Empty>
-          )}
-          {apps.map((a, i) => <Row key={a.id} a={a} selected={sel === i} active={shown === a.id && open !== null} />)}
-        </Card>
-        {undecided.map((app) => (
-          <p key={app} className="mt-2 px-1 text-[12px] text-default-500">
-            <span className="font-mono text-foreground">{app}</span> has several accounts and no default, so agents will ask you which one.{" "}
-            <button className="text-primary hover:underline" onClick={() => go(`apps/${app}/edit`)}>Pick a default</button>
-          </p>
+      {apps
+        .filter((a) => a.problem || a.auth_warning)
+        .map((a) => (
+          <div className="notice" key={a.id}>
+            <AppIcon small name={a.app} url={a.icon_url} />
+            <strong>{a.alias || a.id}</strong>
+            <span className="min-w-40 flex-1 break-words">{a.auth_warning || a.problem}</span>
+            <Reconnect app={a} />
+          </div>
         ))}
-      </section>
-
-      <Dialog open={open !== null} onClose={() => go("apps")} title={shown ?? "app"} wide>
-        {shown && <AppDialog id={shown} state={state} editing={route[1] === "edit"} />}
+      {view === 0 ? (
+        <>
+          {!state ? (
+            <Skeleton rows={4} />
+          ) : !connected.length ? (
+            <Empty>{apps.length ? "No matching accounts." : "Connect your first app to get started."}</Empty>
+          ) : (
+            <div className="border-t border-divider">
+              {connected.map((rows) => (
+                <Connected key={rows[0].app} rows={rows} />
+              ))}
+            </div>
+          )}
+          {!!preview?.length && !query && (
+            <section className="pt-4">
+              <div className="line mb-4 justify-between">
+                <h2>Discover more apps</h2>
+                <Button variant="light" onClick={() => set(1)}>
+                  Browse all <ArrowRight />
+                </Button>
+              </div>
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+                {preview.map((a) => (
+                  <button key={a.name} className="line panel p-3 hover:bg-default-100" onClick={() => pick(a)}>
+                    <AppIcon small name={a.name} />
+                    <span className="truncate text-sm font-medium">{a.title}</span>
+                    <Plus className="ml-auto size-4 shrink-0 text-default-500" />
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
+        </>
+      ) : view === 1 ? (
+        <>
+          <Categories value={category} onChange={filter} />
+          {error ? (
+            <p role="alert">{error.message}</p>
+          ) : !found ? (
+            <Skeleton rows={3} />
+          ) : !found.length ? (
+            <Empty>No apps match these filters.</Empty>
+          ) : (
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              {found.map((a) => (
+                <article className="panel flex flex-col gap-3" key={a.name}>
+                  <div className="line">
+                    <AppIcon name={a.name} />
+                    <h2>{a.title}</h2>
+                  </div>
+                  <p className="muted line-clamp-2" title={a.about}>
+                    {a.about}
+                  </p>
+                  <div className="line mt-auto flex-wrap">
+                    <Badge>{{ oauth: "1-click OAuth", key: "API key", local: "Local" }[a.auth_kind]}</Badge>
+                    {a.skills_count > 0 && <Badge>{plural(a.skills_count, "skill")}</Badge>}
+                  </div>
+                  <Button size="md" variant="bordered" onClick={() => pick(a)}>
+                    {a.added ? "Connected · + Account" : "Connect"}
+                  </Button>
+                </article>
+              ))}
+            </div>
+          )}
+        </>
+      ) : (
+        <Custom />
+      )}
+      <Dialog open={!!open} onClose={() => go("apps")} title={open || "App"} wide>
+        {open && <AppDialog id={open} state={state} />}
       </Dialog>
       <Dialog open={adding} onClose={() => go("apps")} title="Add an app">
-        <AddDialog preset={route[0] === "add" ? route[1] ?? null : null} />
+        <AddDialog preset={route[1] ?? null} />
       </Dialog>
     </div>
   );
 }
-
-function Row({ a, selected, active }: { a: AppRow; selected: boolean; active: boolean }) {
+function Connected({ rows }: { rows: AppRow[] }) {
+  const a = rows.find((r) => r.default) ?? rows[0];
   return (
-    <button
-      onClick={() => go(`apps/${a.id}`)}
-      className={cn(
-        "group flex h-11 w-full items-center gap-3 border-b border-divider px-4 text-left transition-colors duration-150 last:border-b-0 hover:bg-default-50",
-        (selected || active) && "bg-default-100 hover:bg-default-100 dark:bg-default-200/60 dark:hover:bg-default-200/60",
-      )}
-    >
-      <Dot tone={dotOf(a)} />
-      <span className="flex w-44 shrink-0 items-center gap-1.5">
-        <span className="truncate font-mono text-[13px] font-medium">{a.id}</span>
-        {a.alias && <Badge tone="primary">{a.alias}</Badge>}
+    <button data-account onClick={() => go("apps/" + a.id)}
+      className="group flex w-full items-center gap-4 border-b border-divider py-4 text-left transition-colors hover:bg-default-100/50">
+      <AppIcon name={a.app} url={a.icon_url} />
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-sm font-medium">{a.title || a.app}</span>
+        <span className="muted block truncate">{a.about || `${plural(rows.length, "account")} · ${a.tools === null ? "Tools not indexed" : plural(a.tools, "tool")}`}</span>
       </span>
-      <span className={cn("min-w-0 flex-1 truncate", a.problem ? "font-mono text-[11.5px] text-danger-ink" : "text-default-500")}>
-        {a.problem ?? a.about ?? a.title ?? ""}
-      </span>
-      <span className="flex shrink-0 items-center gap-1.5">
-        {a.default && a.accounts > 1 && <Badge tone="success">default</Badge>}
-        {!a.enabled && <Badge>off</Badge>}
-        {a.tools !== null && <Badge>{plural(a.tools, "tool")}</Badge>}
-        {a.skills > 0 && <Badge tone="primary">{plural(a.skills, "skill")}</Badge>}
-      </span>
-      <ChevronRight className="size-3.5 shrink-0 text-default-300 transition-transform duration-200 group-hover:translate-x-0.5 group-hover:text-default-500" />
+      <span className="hidden text-xs text-default-500 sm:block">{plural(rows.length, "account")}</span>
+      <Status rows={rows} />
+      <ChevronRight className="size-4 shrink-0 text-default-400 group-hover:text-foreground" />
     </button>
   );
 }

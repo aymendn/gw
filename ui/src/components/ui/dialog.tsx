@@ -10,7 +10,7 @@ export function Dialog({
   return (
     <D.Root open={open} onOpenChange={(o) => !o && onClose()}>
       <D.Portal>
-        <D.Overlay className="fixed inset-0 z-40 grid place-items-start justify-items-center overflow-y-auto bg-black/35 px-4 pt-[9vh] pb-10 backdrop-blur-[3px] data-[state=closed]:animate-overlay-out data-[state=open]:animate-overlay-in dark:bg-black/60">
+        <D.Overlay className="fixed inset-0 z-40 grid grid-cols-[minmax(0,1fr)] place-items-start justify-items-center overflow-x-hidden overflow-y-auto bg-black/35 px-4 pt-[9vh] pb-10 backdrop-blur-[3px] data-[state=closed]:animate-overlay-out data-[state=open]:animate-overlay-in dark:bg-black/60">
           <D.Content
             aria-describedby={undefined}
             // Fields that want focus take it themselves; otherwise nothing lights up.
@@ -19,7 +19,7 @@ export function Dialog({
             onPointerDownOutside={(e) => (e.target as HTMLElement).closest("[data-console]") && e.preventDefault()}
             onInteractOutside={(e) => (e.target as HTMLElement).closest("[data-console]") && e.preventDefault()}
             className={cn(
-              "relative w-full rounded-2xl bg-content1 shadow-dialog outline-none data-[state=closed]:animate-dialog-out data-[state=open]:animate-dialog-in",
+              "relative min-w-0 w-full rounded-2xl bg-content1 shadow-dialog outline-none data-[state=closed]:animate-dialog-out data-[state=open]:animate-dialog-in",
               wide ? "max-w-[720px]" : "max-w-[520px]",
               className,
             )}

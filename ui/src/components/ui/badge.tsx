@@ -4,7 +4,7 @@ import { cn } from "@/lib/utils"
 
 /** HeroUI's "flat" chip. */
 const badgeVariants = cva(
-  "inline-flex h-5 w-fit shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2 font-mono text-[11px] leading-none",
+  "inline-flex h-5 w-fit shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2 font-medium text-[11px] leading-none",
   {
     variants: {
       tone: {

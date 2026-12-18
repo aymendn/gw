@@ -1,3 +1,4 @@
+import AppIcon from "@/components/AppIcon";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUpRight, Download, Plus, Trash2 } from "lucide-react";
 import { del, put, refreshAll, setCached, useApi, type Skills as SkillsData } from "@/api";
@@ -40,7 +41,7 @@ export default function Skills({ name }: { name: string | null }) {
       key={p}
       onClick={() => go(`skills/${p}`)}
       className={cn(
-        "flex h-7 w-full items-center gap-2 rounded-lg px-2.5 text-left hover:bg-default-100",
+        "flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left hover:bg-default-100",
         pick?.name === p && "bg-primary/12 text-primary hover:bg-primary/15",
       )}
     >
@@ -59,9 +60,9 @@ export default function Skills({ name }: { name: string | null }) {
   };
 
   return (
-    <div className="grid grid-cols-[200px_1fr] gap-4">
-      <aside className="space-y-4">
-        <Label text="skills">
+    <div className="grid sm:grid-cols-[226px_1fr] gap-5">
+      <aside className="space-y-4 max-sm:max-h-56 max-sm:overflow-auto">
+        <Label text="Skill library">
           <Button variant="light" size="icon" title="new skill" onClick={() => setNaming("")}><Plus /></Button>
         </Label>
         {naming !== null && (
@@ -80,8 +81,8 @@ export default function Skills({ name }: { name: string | null }) {
         )}
         {data?.apps.map((a) => (
           <div key={a.app}>
-            <button onClick={() => go(`apps/${a.app}`)} className="group mb-0.5 flex w-full items-center gap-1 px-2.5 text-[11px] font-medium text-default-500 hover:text-foreground">
-              {a.title ?? a.app}
+            <button onClick={() => go(`apps/${a.app}`)} className="group mb-1.5 flex w-full items-center gap-2 px-2.5 text-[13px] font-medium hover:text-foreground">
+              <AppIcon name={a.app} small />{a.title ?? a.app}
               <ArrowUpRight className="size-3 opacity-0 group-hover:opacity-100" />
             </button>
             {item(a.app, "notes", a.notes ? undefined : "empty")}
@@ -91,7 +92,7 @@ export default function Skills({ name }: { name: string | null }) {
               <button
                 key={m}
                 onClick={() => run(["skills", "add", m])}
-                className="group flex h-7 w-full items-center gap-2 rounded-lg px-2.5 text-left text-default-400 hover:bg-default-100 hover:text-foreground"
+                className="group flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-default-400 hover:bg-default-100 hover:text-foreground"
                 title="download from the app's maker"
               >
                 <span className="truncate font-mono text-[12px]">{m.split("/").pop()}</span>

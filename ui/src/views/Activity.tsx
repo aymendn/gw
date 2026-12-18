@@ -8,9 +8,9 @@ const tone = (r: string) =>
 export function CallRow({ e, app = true }: { e: Entry; app?: boolean }) {
   const [server, ...tool] = e.tool.split(".");
   return (
-    <div className="flex h-9 items-center gap-3 border-b border-divider px-4 font-mono text-[12px] last:border-b-0">
+    <div className="flex h-12 items-center gap-3 border-b border-divider px-4 font-mono text-[12px] last:border-b-0">
       <span className="w-8 shrink-0 text-right text-default-400">{ago(e.at)}</span>
-      <span className="w-28 shrink-0 truncate text-default-500">{e.client}</span>
+      <span className="hidden sm:block w-28 shrink-0 truncate text-default-500">{e.client}</span>
       <span className="min-w-0 flex-1 truncate">
         {app && tool.length > 0 && <span className="text-default-500">{server}.</span>}
         {tool.length > 0 ? tool.join(".") : e.tool}
@@ -26,7 +26,7 @@ export default function Activity() {
   const { data } = useApi<Entry[]>("/activity", 3000);
   return (
     <section>
-      <Label text="calls, newest first" count={data?.length} />
+      <Label text="Recent calls" count={data?.length} />
       <Card>
         {!data && <Skeleton rows={8} h="h-9" />}
         {data?.length === 0 && <Empty>No calls yet.</Empty>}

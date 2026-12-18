@@ -8,7 +8,7 @@ const load = () => import("./terminal/Xterm");
 const Xterm = lazy(load);
 export const preloadTerminal = () => { load(); };
 
-type Run = (args: string[]) => Promise<Job>;
+type Run = (args: string[], jobId?:number) => Promise<Job>;
 type Status = { cmd: string; done: boolean; ok: boolean };
 const RunContext = createContext<Run>(async () => ({ cmd: "", output: "", done: true, ok: false }));
 export const useRun = () => useContext(RunContext);
@@ -41,7 +41,7 @@ export function RunProvider({ children }: { children: ReactNode }) {
     timers.current.add(t);
   };
 
-  const run = useCallback<Run>(async (args) => {
+  const run = useCallback<Run>(async (args,jobId) => {
     const cmd = `gw ${args.join(" ")}`;
     setUsed(true);
     setOpen(true);
@@ -49,7 +49,7 @@ export function RunProvider({ children }: { children: ReactNode }) {
     setLast({ cmd, done: false, ok: false });
     let id: number;
     try {
-      ({ id } = await post<{ id: number }>("/run", { args }));
+      if(jobId!==undefined) id=jobId; else ({ id } = await post<{ id: number }>("/run", { args }));
     } catch (e) {
       const message = (e as Error).message;
       feed.write(`${RED}${message}${RESET}\n\n`);

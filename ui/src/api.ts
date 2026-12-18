@@ -4,17 +4,30 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 // in this tab only.
 const KEY = "gw-token";
 if (location.hash.length > 8) {
-  try { sessionStorage.setItem(KEY, location.hash.slice(1)); } catch { /* private mode */ }
+  try {
+    sessionStorage.setItem(KEY, location.hash.slice(1));
+  } catch {
+    /* private mode */
+  }
   history.replaceState(null, "", location.pathname + location.search);
 }
 let memory = "";
 function token(): string {
-  try { return sessionStorage.getItem(KEY) ?? memory; } catch { return memory; }
+  try {
+    return sessionStorage.getItem(KEY) ?? memory;
+  } catch {
+    return memory;
+  }
 }
 if (!memory) memory = token();
 
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number) { super(message); }
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
 }
 
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -27,17 +40,25 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   return body as T;
 }
 
-export const patch = <T,>(path: string, body: unknown) => api<T>(path, { method: "PATCH", body: JSON.stringify(body) });
-export const put = <T,>(path: string, body: unknown) => api<T>(path, { method: "PUT", body: JSON.stringify(body) });
-export const post = <T,>(path: string, body: unknown) => api<T>(path, { method: "POST", body: JSON.stringify(body) });
-export const del = <T,>(path: string) => api<T>(path, { method: "DELETE" });
+export const patch = <T>(path: string, body: unknown) =>
+  api<T>(path, { method: "PATCH", body: JSON.stringify(body) });
+export const put = <T>(path: string, body: unknown) => api<T>(path, { method: "PUT", body: JSON.stringify(body) });
+export const post = <T>(path: string, body: unknown) =>
+  api<T>(path, { method: "POST", body: JSON.stringify(body) });
+export const del = <T>(path: string) => api<T>(path, { method: "DELETE" });
 
 // A tiny cache: what was loaded once shows at once, and is refreshed behind it.
 const cache = new Map<string, unknown>();
 const listeners = new Set<() => void>();
 let version = 0;
-function bump() { version++; listeners.forEach((l) => l()); }
-function subscribe(l: () => void) { listeners.add(l); return () => listeners.delete(l); }
+function bump() {
+  version++;
+  listeners.forEach((l) => l());
+}
+function subscribe(l: () => void) {
+  listeners.add(l);
+  return () => listeners.delete(l);
+}
 
 export function useApi<T>(path: string | null, every?: number) {
   useSyncExternalStore(subscribe, () => version);
@@ -56,9 +77,15 @@ export function useApi<T>(path: string | null, every?: number) {
   useEffect(() => {
     alive.current = true;
     load();
-    if (!every) return () => { alive.current = false; };
+    if (!every)
+      return () => {
+        alive.current = false;
+      };
     const t = setInterval(() => document.visibilityState === "visible" && load(), every);
-    return () => { alive.current = false; clearInterval(t); };
+    return () => {
+      alive.current = false;
+      clearInterval(t);
+    };
   }, [load, every]);
   return { data: (path ? cache.get(path) : undefined) as T | undefined, error, reload: load };
 }
@@ -66,22 +93,53 @@ export function useApi<T>(path: string | null, every?: number) {
 /** Load into the cache ahead of time, so the next page shows at once. */
 export async function prefetch(path: string) {
   if (cache.has(path)) return;
-  try { cache.set(path, await api(path)); bump(); } catch { /* it loads when shown */ }
+  try {
+    cache.set(path, await api(path));
+    bump();
+  } catch {
+    /* it loads when shown */
+  }
 }
 
-export function setCached(path: string, value: unknown) { cache.set(path, value); bump(); }
+export function setCached(path: string, value: unknown) {
+  cache.set(path, value);
+  bump();
+}
 
 /** Refresh everything shown. */
 export async function refreshAll() {
-  await Promise.all([...cache.keys()].map(async (p) => {
-    try { cache.set(p, await api(p)); } catch { /* keep what we had */ }
-  }));
+  await Promise.all(
+    [...cache.keys()].map(async (p) => {
+      try {
+        cache.set(p, await api(p));
+      } catch {
+        /* keep what we had */
+      }
+    }),
+  );
   bump();
 }
 
 export type AppRow = {
-  id: string; app: string; accounts: number; alias: string | null; default: boolean; title: string | null; about: string | null; enabled: boolean; running: boolean;
-  state: string; tools: number | null; skills: number; problem: string | null;
+  identity: string | null;
+  category: string;
+  auth_kind: "oauth" | "key" | "local" | "none";
+  auth_warning: string | null;
+  auth_expires_at: number | null;
+  id: string;
+  app: string;
+  accounts: number;
+  alias: string | null;
+  default: boolean;
+  title: string | null;
+  about: string | null;
+  icon_url: string | null;
+  enabled: boolean;
+  running: boolean;
+  state: string;
+  tools: number | null;
+  skills: number;
+  problem: string | null;
 };
 export type UseWhen = "asked" | "relevant";
 export type ConfirmMode = "dialog" | "deny" | "off";
@@ -89,20 +147,96 @@ export type Settings = {
   use_when: UseWhen;
   confirm: ConfirmMode;
   idle_minutes: number;
+  remote_idle_minutes: number;
+  max_response_chars: number;
   exit_minutes: number;
   path: string[];
 };
-export type State = { service: string; notices: string[]; apps: AppRow[]; use_when: UseWhen };
-export type CatalogApp = { name: string; title: string; about: string; tags: string; added: boolean };
+export type State = {
+  agent_conflicts: number;
+  service: string;
+  notices: string[];
+  apps: AppRow[];
+  use_when: UseWhen;
+};
+export type CatalogApp = {
+  name: string;
+  title: string;
+  about: string;
+  tags: string;
+  category: string;
+  auth_kind: "oauth" | "key" | "local";
+  skills_count: number;
+  account_count: number;
+  added: boolean;
+};
 export type SkillItem = { name: string; about: string };
-export type SkillApp = { app: string; title: string | null; notes: boolean; skills: SkillItem[]; offered: SkillItem[]; missing: string[] };
+export type SkillApp = {
+  app: string;
+  title: string | null;
+  notes: boolean;
+  skills: SkillItem[];
+  offered: SkillItem[];
+  missing: string[];
+};
 export type Skills = { apps: SkillApp[]; general: SkillItem[] };
 export type Entry = { at: number; client: string; tool: string; args: string[]; result: string; ms: number };
 export type Rule = "free" | "asks" | "blocked";
 /** `by`: who set the rule (this tool by name, or a pattern); `auto`: what it is without rules
  * (reads run, writes follow the gateway's mode); `write`: it may send, change or delete. */
-export type Tool = { name: string; about: string; rule: Rule; by: "you" | "pattern" | null; auto: Rule; write: boolean };
-export type AppDetail = { allow: string[]; confirm: string[]; deny: string[]; source: string; local: boolean; mode: ConfirmMode; tools: Tool[]; calls: Entry[] };
+export type Tool = {
+  name: string;
+  about: string;
+  rule: Rule;
+  by: "you" | "pattern" | null;
+  auto: Rule;
+  write: boolean;
+  input_schema?: Record<string, unknown>;
+};
+export type AgentOverride = {
+  enabled?: boolean | null;
+  mode?: ConfirmMode | null;
+  allow: string[];
+  confirm: string[];
+  deny: string[];
+};
+export type AgentConflict = { file: string; summary: string; fixable: boolean };
+export type DuplicateMcp = {
+  name: string;
+  source: string;
+  url: string | null;
+  command: string | null;
+  args: string[];
+};
+export type AgentStatus = {
+  id: string;
+  name: string;
+  installed: boolean;
+  connected: boolean;
+  skill_installed: boolean;
+  config_path: string | null;
+  conflicts: AgentConflict[];
+  duplicate_mcps: DuplicateMcp[];
+};
+export type AgentsResponse = { gw_command: string; agents: AgentStatus[] };
+export type AppDetail = {
+  identity: string | null;
+  max_response_chars: number | null;
+  oauth_client_secret_name: string | null;
+  oauth_scopes: string[];
+  auth_warning: string | null;
+  auth_expires_at: number | null;
+  has_refresh_token: boolean;
+  agents: Record<string, AgentOverride>;
+  allow: string[];
+  confirm: string[];
+  deny: string[];
+  source: string;
+  local: boolean;
+  mode: ConfirmMode;
+  tools: Tool[];
+  calls: Entry[];
+};
 export type Job = { cmd: string; output: string; done: boolean; ok: boolean };
 
 /** The `gw …` command a problem says to run, if the page may run it. */
@@ -123,7 +257,7 @@ export function ago(at: number): string {
 
 export function dotOf(a: AppRow): "off" | "bad" | "live" | "ok" {
   if (!a.enabled || (a.tools === null && !a.problem)) return "off";
-  if (a.problem) return "bad";
+  if (a.problem || a.auth_warning) return "bad";
   return a.running ? "live" : "ok";
 }
 

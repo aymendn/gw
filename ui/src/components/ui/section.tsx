@@ -4,7 +4,7 @@ import { cn } from "@/lib/utils";
 /** A small mono heading above a card. */
 export function Label({ text, count, children, className }: { text: string; count?: number; children?: ReactNode; className?: string }) {
   return (
-    <div className={cn("mb-2 flex h-7 items-center gap-2 px-1 font-mono text-[11px] text-default-500", className)}>
+    <div className={cn("mb-2 flex h-7 items-center gap-2 px-1 font-medium text-[13px] first-letter:uppercase", className)}>
       <span>{text}</span>
       {count !== undefined && <span className="text-default-400">{count}</span>}
       <div className="ml-auto flex items-center gap-1">{children}</div>

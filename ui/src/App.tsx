@@ -10,10 +10,10 @@ import { Logo } from "./components/Logo";
 import Apps from "./views/Apps";
 import SkillsView from "./views/Skills";
 import Activity from "./views/Activity";
-import Keys from "./views/Keys";
+import Agents from "./views/Agents";
 import ConfigView from "./views/Config";
 
-const TABS = ["apps", "skills", "activity", "keys", "config"] as const;
+const TABS = ["apps", "skills", "agents", "activity", "config"] as const;
 const GITHUB_URL = "https://github.com/aymendn/gw";
 
 function GitHubIcon({ className }: { className?: string }) {
@@ -29,17 +29,24 @@ function useTheme() {
     try {
       const saved = localStorage.getItem("gw-theme");
       if (saved) return saved === "dark";
-    } catch { /* fine */ }
+    } catch {
+      /* fine */
+    }
     return matchMedia("(prefers-color-scheme: dark)").matches;
   };
   const [dark, setDark] = useState(initial);
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
   }, [dark]);
-  const toggle = () => setDark((d) => {
-    try { localStorage.setItem("gw-theme", d ? "light" : "dark"); } catch { /* fine */ }
-    return !d;
-  });
+  const toggle = () =>
+    setDark((d) => {
+      try {
+        localStorage.setItem("gw-theme", d ? "light" : "dark");
+      } catch {
+        /* fine */
+      }
+      return !d;
+    });
   return [dark, toggle] as const;
 }
 
@@ -50,7 +57,7 @@ export default function App() {
 
   // Everything else is small and local: load it now so no page waits later.
   useEffect(() => {
-    ["/skills", "/catalog", "/activity", "/keys", "/config", "/settings"].forEach(prefetch);
+    ["/agents", "/skills", "/catalog", "/activity", "/keys", "/config", "/settings"].forEach(prefetch);
     const idle = window.requestIdleCallback ?? ((f: () => void) => setTimeout(f, 300));
     idle(preloadEditor);
   }, []);
@@ -60,7 +67,7 @@ export default function App() {
 
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      const typing = (e.target as HTMLElement).closest("input, textarea");
+      const typing = (e.target as HTMLElement).closest("input, textarea, select, [contenteditable]");
       if (e.key === "Escape" && !typing && route.length > 1 && route[0] !== "apps") return up();
       if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
       const n = Number(e.key);
@@ -72,56 +79,81 @@ export default function App() {
 
   if (error?.status === 401) return <Locked />;
 
-  const [tab, ...rest] = route;
+  const [page, ...rest] = route;
+  const tab = page === "keys" ? "config" : page;
   const on = state?.service.startsWith("running");
 
   return (
     <RunProvider>
-      <div className="mx-auto flex min-h-dvh max-w-[960px] flex-col px-4 pb-40">
-        <header className="sticky top-0 z-10 -mx-4 flex h-14 items-center gap-3 bg-background/80 px-4 backdrop-blur-xl">
+      <div className="mx-auto flex min-h-dvh max-w-[1080px] flex-col px-4 pb-40">
+        <header className="sticky top-0 z-10 -mx-4 flex min-h-16 flex-wrap items-center py-2 gap-3 bg-background/80 px-4 backdrop-blur-xl">
           <div className="flex min-w-0 flex-1 items-baseline gap-1.5 font-mono text-[13px]">
-            <button className="flex items-center gap-2 self-center font-semibold tracking-tight" onClick={() => go("apps")}>
-              <Logo size={22} />gw
+            <button
+              className="flex items-center gap-2 self-center font-semibold tracking-tight"
+              onClick={() => go("apps")}
+            >
+              <Logo size={22} />
+              gw
             </button>
-            {route.map((seg, i) => (
-              <Fragment key={i}>
-                <span className="text-default-400">›</span>
-                <button
-                  className={cn("truncate", i === route.length - 1 ? "text-foreground" : "text-default-500 hover:text-foreground")}
-                  onClick={() => go(route.slice(0, i + 1).join("/"))}
-                >
-                  {seg}
-                </button>
-              </Fragment>
-            ))}
+            {route.length > 1 &&
+              route.map((seg, i) => (
+                <Fragment key={i}>
+                  <span className="text-default-400">›</span>
+                  <button
+                    className={cn(
+                      "truncate",
+                      i === route.length - 1 ? "text-foreground" : "text-default-500 hover:text-foreground",
+                    )}
+                    onClick={() => go(route.slice(0, i + 1).join("/"))}
+                  >
+                    {seg}
+                  </button>
+                </Fragment>
+              ))}
           </div>
-          <nav className="flex gap-0.5 rounded-xl bg-default-100 p-[3px]">
+          <nav className="max-md:order-last max-md:w-full overflow-x-auto sm:justify-center flex gap-0.5 rounded-xl bg-default-100 p-[3px]">
             {TABS.map((t, i) => (
               <button
                 key={t}
+                aria-current={tab === t ? "page" : undefined}
                 onClick={() => go(t)}
                 className={cn(
-                  "group flex h-7 items-center gap-1.5 rounded-[9px] px-3 text-[12px] font-medium text-default-500 hover:text-foreground",
+                  "group capitalize flex h-8 max-sm:px-2 items-center gap-1.5 rounded-[9px] px-3 text-[12px] font-medium text-default-500 hover:text-foreground",
                   tab === t && "bg-content1 text-foreground shadow-card dark:bg-default-300/70",
                 )}
               >
                 {t}
-                <kbd className={cn("hidden font-mono text-[10px] text-default-400 sm:inline", tab !== t && "opacity-0 group-hover:opacity-100")}>{i + 1}</kbd>
+                {t === "agents" && !!state?.agent_conflicts && (
+                  <span className="rounded-full bg-warning/15 text-warning-ink px-1.5">
+                    {state.agent_conflicts}
+                  </span>
+                )}
+                <kbd
+                  className={cn(
+                    "hidden font-mono text-[10px] text-default-400 sm:inline",
+                    tab !== t && "opacity-0 group-hover:opacity-100",
+                  )}
+                >
+                  {i + 1}
+                </kbd>
               </button>
             ))}
           </nav>
           <div className="flex flex-1 items-center justify-end gap-1.5">
-            <span className="hidden items-center gap-1.5 font-mono text-[11px] text-default-500 sm:flex" title={state?.service}>
-              <span className={cn("size-1.5 rounded-full", on ? "bg-success shadow-[0_0_6px] shadow-success" : "bg-default-300")} />
+            <span
+              className="hidden items-center gap-1.5 font-mono text-[11px] text-default-500 sm:flex"
+              title={state?.service}
+            >
+              <span
+                className={cn(
+                  "size-1.5 rounded-full",
+                  on ? "bg-success shadow-[0_0_6px] shadow-success" : "bg-default-300",
+                )}
+              />
               {on ? "on" : "idle"}
             </span>
             <Button variant="light" size="sm" className="rounded-lg px-2" asChild>
-              <a
-                href={GITHUB_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                title="Star gw on GitHub"
-              >
+              <a href={GITHUB_URL} target="_blank" rel="noopener noreferrer" title="Star gw on GitHub">
                 <GitHubIcon className="size-3.5" />
                 <span className="hidden sm:inline">GitHub</span>
                 <ArrowUpRight className="size-3 opacity-60" />
@@ -133,12 +165,18 @@ export default function App() {
           </div>
         </header>
 
-        <main key={tab} className="mt-3 animate-page">
+        <main key={page} className="mt-6 animate-page">
+          {error && (
+            <p role="alert" className="notice">
+              {error.message}
+            </p>
+          )}
+          <h1 className="mb-5 text-3xl font-semibold capitalize tracking-tight">{tab}</h1>
           {tab === "apps" && <Apps state={state} route={rest} />}
           {tab === "skills" && <SkillsView name={rest.join("/") || null} />}
           {tab === "activity" && <Activity />}
-          {tab === "keys" && <Keys />}
-          {tab === "config" && <ConfigView />}
+          {tab === "agents" && <Agents />}
+          {tab === "config" && <ConfigView secrets={page === "keys"} />}
           {!TABS.includes(tab as (typeof TABS)[number]) && <Apps state={state} route={[]} />}
         </main>
       </div>

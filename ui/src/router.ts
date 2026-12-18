@@ -4,18 +4,20 @@ import { useSyncExternalStore } from "react";
 const listeners = new Set<() => void>();
 const parse = (): string[] => {
   const q = new URLSearchParams(location.search);
-  const p = q.get("p") ?? q.get("tab") ?? "apps";
+  const p = location.hash === "#keys" ? "keys" : (q.get("p") ?? q.get("tab") ?? "apps");
   return p.split("/").filter(Boolean);
 };
 let current = parse();
 let key = current.join("/");
 const emit = () => listeners.forEach((l) => l());
 
-addEventListener("popstate", () => {
+function update() {
   current = parse();
   key = current.join("/");
   emit();
-});
+}
+addEventListener("popstate", update);
+addEventListener("hashchange", update);
 
 export function go(path: string, replace = false) {
   if (path === key) return;
@@ -33,7 +35,10 @@ export const up = () => go(current.slice(0, -1).join("/") || "apps");
 
 export function useRoute(): string[] {
   return useSyncExternalStore(
-    (l) => { listeners.add(l); return () => listeners.delete(l); },
+    (l) => {
+      listeners.add(l);
+      return () => listeners.delete(l);
+    },
     () => current,
   );
 }
