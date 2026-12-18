@@ -3,7 +3,7 @@ import { Dialog, ConfirmDialog } from "@/components/ui/dialog";
 import { Select } from "@/components/ui/select";
 import AddDialog from "./AddDialog";
 import { useRef, useState } from "react";
-import { Ellipsis, ChevronRight, Download, Plus, RotateCw, Square, Trash2, Wrench } from "lucide-react";
+import { BookOpen, Ellipsis, ChevronRight, Download, FileText, Plus, RotateCw, Square, Trash2, Wrench } from "lucide-react";
 import {
   fixOf,
   patch,
@@ -200,48 +200,59 @@ export default function AppDialog({ id, state }: { id: string; state?: State }) 
         )}
         {tab === 2 && (
           <>
-            <Section title="Skills" count={own ? own.skills.length + own.offered.length + 1 : undefined}>
-              <div className="border-y border-divider">
+            <Section title="Skills & notes" count={own ? own.skills.length + own.offered.length + 1 : undefined}>
+              <div className="divide-y divide-divider border-y border-divider">
                 {!skills && <Skeleton rows={2} h="h-9" />}
                 {skills && (
                   <Link
-                    name="notes"
+                    icon={<FileText className="size-4" />}
+                    name="Usage notes"
                     about={
-                      own?.notes ? "Your notes on how to use it." : "Empty. Tell agents how you like it used."
+                      own?.notes
+                        ? `Personal instructions agents read before using ${app.title || app.app}.`
+                        : `Empty. Tell agents how you prefer to use ${app.title || app.app}.`
                     }
+                    tag={!own?.notes ? "Empty" : undefined}
                     dim={!own?.notes}
                     to={`skills/${own?.app ?? id}`}
                   />
                 )}
                 {own?.skills.map((s) => (
-                  <Link key={s.name} name={s.name.split("/").pop()!} about={s.about} to={`skills/${s.name}`} />
+                  <Link
+                    key={s.name}
+                    icon={<BookOpen className="size-4" />}
+                    name={s.name.split("/").pop()!}
+                    about={s.about || "Markdown playbook read by agents on demand"}
+                    to={`skills/${s.name}`}
+                  />
                 ))}
                 {own?.offered.map((s) => (
                   <Link
                     key={s.name}
+                    icon={<BookOpen className="size-4" />}
                     name={s.name.split("/").pop()!}
                     about={s.about}
-                    tag="from the app"
+                    tag="Built-in"
                     to={`skills/${s.name}`}
                   />
                 ))}
                 {own?.missing.map((m) => (
-                  <button
-                    key={m}
-                    onClick={() => run(["skills", "add", m])}
-                    className="flex h-9 w-full items-center gap-3 border-b border-divider px-3 text-left last:border-b-0 hover:bg-default-100"
-                  >
-                    <span className="w-1/3 sm:w-44 shrink-0 truncate font-mono text-[12px] text-default-400">
-                      {m.split("/").pop()}
+                  <div key={m} className="flex items-center gap-3 py-3.5">
+                    <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-dashed border-default-300 text-default-400">
+                      <Download className="size-4" />
                     </span>
-                    <span className="flex-1 truncate text-[12px] text-default-400">
-                      From its maker, not downloaded.
-                    </span>
-                    <span className="flex items-center gap-1 text-[12px] text-primary">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="truncate text-[14px] font-medium">{m.split("/").pop()}</span>
+                        <Badge>Maker skill</Badge>
+                      </div>
+                      <p className="muted truncate">Available from its maker, not downloaded.</p>
+                    </div>
+                    <Button variant="bordered" size="sm" onClick={() => run(["skills", "add", m])}>
                       <Download className="size-3.5" />
-                      get
-                    </span>
-                  </button>
+                      Install
+                    </Button>
+                  </div>
                 ))}
               </div>
             </Section>
@@ -289,12 +300,14 @@ function Section({
 }
 
 function Link({
+  icon,
   name,
   about,
   tag,
   dim,
   to,
 }: {
+  icon: React.ReactNode;
   name: string;
   about: string;
   tag?: string;
@@ -304,14 +317,19 @@ function Link({
   return (
     <button
       onClick={() => go(to)}
-      className="group flex min-h-14 w-full items-center gap-3 border-b border-divider py-2 text-left last:border-b-0 hover:bg-default-100"
+      className="group flex w-full items-center gap-3 py-3.5 text-left transition-colors hover:bg-default-100/50"
     >
-      <span className="w-1/3 sm:w-44 shrink-0 truncate font-mono text-[12px]">{name}</span>
-      <span className={cn("min-w-0 flex-1 truncate text-[12px] text-default-500", dim && "text-default-400")}>
-        {about}
+      <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-default-100 text-default-500">
+        {icon}
       </span>
-      {tag && <Badge>{tag}</Badge>}
-      <ChevronRight className="size-3.5 shrink-0 text-default-300 transition-transform duration-200 group-hover:translate-x-0.5 group-hover:text-default-500" />
+      <span className="min-w-0 flex-1">
+        <span className="flex items-center gap-2">
+          <span className="truncate text-[14px] font-medium">{name}</span>
+          {tag && <Badge>{tag}</Badge>}
+        </span>
+        <span className={cn("muted mt-0.5 block truncate", dim && "text-default-400")}>{about}</span>
+      </span>
+      <ChevronRight className="size-4 shrink-0 text-default-400 group-hover:text-foreground" />
     </button>
   );
 }

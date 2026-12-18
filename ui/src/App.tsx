@@ -82,7 +82,9 @@ export default function App() {
         return;
       }
       const typing = target.closest("input, textarea, select, [contenteditable]");
-      if (e.key === "Escape" && !typing && route.length > 1 && (route[0] !== "apps" || route[1] !== "add")) return up();
+      if (e.key === "Escape" && !typing && route.length > 1 && (route[0] !== "apps" || route[1] !== "add")) {
+        return route[0] === "skills" ? go("skills") : up();
+      }
       if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
       const n = Number(e.key);
       if (n >= 1 && n <= TABS.length) go(TABS[n - 1]);
@@ -165,7 +167,14 @@ export default function App() {
               {error.message}
             </p>
           )}
-          {tab !== "apps" && <h1 className="mb-7 text-2xl font-medium capitalize tracking-tight">{tab}</h1>}
+          {tab !== "apps" && tab !== "skills" && (
+            <div className="mb-7">
+              <h1 className="text-2xl font-medium capitalize tracking-tight">{tab}</h1>
+              {tab === "agents" && <p className="mt-1 text-default-500">Connect AI coding tools and MCP clients to gw</p>}
+              {tab === "activity" && <p className="mt-1 text-default-500">Recent tool calls made through your gateway</p>}
+              {tab === "config" && <p className="mt-1 text-default-500">Control agent behavior, service limits, config file and secrets</p>}
+            </div>
+          )}
           {tab === "apps" && <Apps state={state} route={rest} />}
           {tab === "skills" && <SkillsView name={rest.join("/") || null} />}
           {tab === "activity" && <Activity />}

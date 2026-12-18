@@ -347,28 +347,35 @@ export default function Config({ secrets }: { secrets: boolean }) {
             <div className="settings-list">
               {(
                 [
-                  ["remote_idle_minutes", "Remote idle timeout", "minutes"],
-                  ["max_response_chars", "Max response size", "characters"],
+                  ["remote_idle_minutes", "Remote idle timeout", "Close idle connections to remote MCP servers after this many minutes.", "minutes"],
+                  ["max_response_chars", "Max response size", "Truncate tool outputs longer than this many characters.", "characters"],
                 ] as const
-              ).map(([field, label, unit]) => (
-                <label key={field} className="flex items-center gap-3">
-                  <span className="flex-1 font-medium">{label}</span>
-                  <Input
-                    className="w-28"
-                    key={settings?.[field]}
-                    disabled={!settings}
-                    type="number"
-                    min="0"
-                    defaultValue={settings?.[field]}
-                    onBlur={(e) => {
-                      const el = e.currentTarget;
-                      if (el.value && el.validity.valid && el.valueAsNumber !== settings?.[field])
-                        updateSettings({ [field]: el.valueAsNumber });
-                      else el.value = String(settings?.[field]);
-                    }}
-                  />
-                  <span className="unit">{unit}</span>
-                </label>
+              ).map(([field, label, description, unit]) => (
+                <div key={field} className="flex items-center justify-between gap-4">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[14px] font-medium">{label}</div>
+                    <p className="mt-0.5 text-[13px] text-default-500">{description}</p>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <Input
+                      className="w-24 text-right"
+                      key={settings?.[field]}
+                      disabled={!settings}
+                      type="number"
+                      min="0"
+                      aria-label={`${label} in ${unit}`}
+                      defaultValue={settings?.[field]}
+                      onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+                      onBlur={(e) => {
+                        const el = e.currentTarget;
+                        if (el.value && el.validity.valid && el.valueAsNumber !== settings?.[field])
+                          updateSettings({ [field]: el.valueAsNumber });
+                        else el.value = String(settings?.[field] ?? "");
+                      }}
+                    />
+                    <span className="unit">{unit}</span>
+                  </div>
+                </div>
               ))}
 
               <div className="flex items-center justify-between gap-4">
@@ -386,7 +393,7 @@ export default function Config({ secrets }: { secrets: boolean }) {
                     onChange={(e) => setIdleInput(e.target.value)}
                     onBlur={() => commitNumber("idle_minutes", idleInput)}
                     onKeyDown={(e) => e.key === "Enter" && commitNumber("idle_minutes", idleInput)}
-                    className="w-20 text-right font-mono"
+                    className="w-24 text-right"
                     aria-label="App idle timeout in minutes"
                   />
                   <span className="unit">minutes</span>
@@ -408,7 +415,7 @@ export default function Config({ secrets }: { secrets: boolean }) {
                     onChange={(e) => setExitInput(e.target.value)}
                     onBlur={() => commitNumber("exit_minutes", exitInput)}
                     onKeyDown={(e) => e.key === "Enter" && commitNumber("exit_minutes", exitInput)}
-                    className="w-20 text-right font-mono"
+                    className="w-24 text-right"
                     aria-label="Service exit timeout in minutes"
                   />
                   <span className="unit">minutes</span>
