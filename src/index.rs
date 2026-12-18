@@ -11,6 +11,7 @@ use crate::catalog;
 use crate::config::{Config, Server};
 use crate::home::GwHome;
 use crate::policy::words;
+use crate::skills;
 use crate::vault;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -155,7 +156,7 @@ impl Index {
         only: Option<&str>,
         limit: usize,
     ) -> Vec<(&'a str, &'a Tool)> {
-        let query = terms(query);
+        let query = query_terms(query);
         let mut hits = Vec::new();
         for (id, tools) in &self.servers {
             let Some(srv) = config.servers.get(id).filter(|s| s.is_enabled()) else {
@@ -173,18 +174,9 @@ impl Index {
                 let mut score = 0;
                 let mut about_tool = false;
                 for q in &query {
-                    let tool_score = [(&name, 5), (&description, 2)]
-                        .iter()
-                        .filter(|(set, _)| set.contains(q))
-                        .map(|(_, points)| *points)
-                        .max();
-                    if let Some(points) = tool_score {
-                        score += points;
-                        about_tool = true;
-                    }
-                    if service.contains(q) {
-                        score += 2;
-                    }
+                    let points = q.score(&name, 5, 3).max(q.score(&description, 2, 1));
+                    about_tool |= points > 0;
+                    score += points + q.score(&service, 2, 1);
                 }
                 // With a server filter, an empty or unmatched query lists its tools.
                 if score > 0 || only.is_some() {
@@ -229,6 +221,156 @@ pub fn matches_service(
         || alias.is_some_and(|a| want == norm_service(a))
 }
 
+const GROUPS: &[&[&str]] = &[
+    &["mail", "email", "inbox", "message", "gmail"],
+    &[
+        "meeting",
+        "event",
+        "calendar",
+        "schedule",
+        "appointment",
+        "invite",
+    ],
+    &["issue", "ticket", "task", "bug", "todo"],
+    &["doc", "document", "page", "note", "wiki"],
+    &["chat", "dm", "channel", "slack", "thread"],
+    &["file", "drive", "folder", "attachment", "upload"],
+    &["contact", "person", "user", "member"],
+    &["find", "search", "lookup", "query", "list", "get", "fetch"],
+    &["new", "create", "add", "make", "schedule", "send", "post"],
+];
+
+struct QueryTerm {
+    word: String,
+    synonyms: Vec<&'static str>,
+}
+
+fn query_terms(query: &str) -> Vec<QueryTerm> {
+    terms(query)
+        .into_iter()
+        .map(|word| {
+            let synonyms = GROUPS
+                .iter()
+                .filter(|group| group.contains(&word.as_str()))
+                .flat_map(|group| group.iter().copied())
+                .collect();
+            QueryTerm { word, synonyms }
+        })
+        .collect()
+}
+
+impl QueryTerm {
+    fn score(&self, field: &[String], exact: usize, related: usize) -> usize {
+        if field.contains(&self.word) {
+            return exact;
+        }
+        let fuzzy = self.word.chars().count() >= 4;
+        if field.iter().any(|w| {
+            self.synonyms.contains(&w.as_str())
+                || (fuzzy && (w.starts_with(&self.word) || one_edit(&self.word, w)))
+        }) {
+            related
+        } else {
+            0
+        }
+    }
+}
+
+// After the first mismatch, allow one insertion, deletion, replacement or adjacent swap.
+fn one_edit(a: &str, b: &str) -> bool {
+    let (mut a, mut b) = (a.chars(), b.chars());
+    loop {
+        match (a.next(), b.next()) {
+            (Some(x), Some(y)) if x == y => continue,
+            (Some(x), Some(y)) => {
+                let (ar, br) = (a.as_str(), b.as_str());
+                return ar == br
+                    || ar.strip_prefix(y) == Some(br)
+                    || br.strip_prefix(x) == Some(ar)
+                    || ar
+                        .strip_prefix(y)
+                        .is_some_and(|tail| br.strip_prefix(x) == Some(tail));
+            }
+            _ => return a.as_str().is_empty() && b.as_str().is_empty(),
+        }
+    }
+}
+
+pub struct SkillHit {
+    pub name: String,
+    pub description: String,
+    pub score: usize,
+}
+
+pub fn search_skills(
+    home: &GwHome,
+    config: &Config,
+    query: &str,
+    only: Option<&str>,
+    limit: usize,
+) -> Vec<SkillHit> {
+    let query = query_terms(query);
+    let mut hits = Vec::new();
+    if query.is_empty() || limit == 0 {
+        return hits;
+    }
+    let services: Vec<_> = config
+        .servers
+        .iter()
+        .map(|(id, server)| {
+            (
+                skills::names_for(config, id),
+                only.is_none_or(|o| {
+                    matches_service(o, id, catalog::of(id), server.alias.as_deref())
+                }),
+            )
+        })
+        .collect();
+    for skill in skills::all(home) {
+        let app = skill.app();
+        if let Some(folder) = app {
+            if only.is_some_and(|o| {
+                !matches_service(o, folder, catalog::of(folder), None)
+                    && !services
+                        .iter()
+                        .any(|(names, matched)| *matched && names.iter().any(|n| n == folder))
+            }) {
+                continue;
+            }
+        } else if services
+            .iter()
+            .any(|(names, _)| names.contains(&skill.name))
+        {
+            continue;
+        }
+        let name = terms(skill.name.rsplit('/').next().unwrap());
+        let triggers = terms(&skill.triggers().join(" "));
+        let description = skill.description();
+        let desc = terms(&description);
+        let service = terms(app.unwrap_or_default());
+        let mut score = 0;
+        let mut strong = false;
+        for q in &query {
+            let points = q
+                .score(&triggers, 6, 3)
+                .max(q.score(&name, 5, 3))
+                .max(q.score(&desc, 2, 1));
+            strong |= points >= 5;
+            score += points + q.score(&service, 2, 1);
+        }
+        if score > 0 && (only.is_none() || app.is_some() || strong) {
+            hits.push(SkillHit {
+                name: skill.name,
+                description,
+                score,
+            });
+        }
+    }
+    hits.sort_by(|a, b| b.score.cmp(&a.score).then(a.name.cmp(&b.name)));
+    hits.truncate(limit);
+    hits
+}
+
 fn terms(text: &str) -> Vec<String> {
     const STOP: &[&str] = &[
         "a", "an", "the", "my", "to", "of", "in", "on", "for", "and", "or", "with", "from", "is",
@@ -251,6 +393,47 @@ fn terms(text: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use rmcp::model::JsonObject;
+
+    #[test]
+    fn exact_names_outrank_related_names() {
+        let q = &query_terms("email")[0];
+        let score = |name| q.score(&terms(name), 5, 3);
+        assert!(score("emails") > score("inbox"));
+        assert!(score("inbox") > 0);
+        for typo in ["emial", "emil", "emaail", "emait"] {
+            assert!(score(typo) > 0);
+        }
+        assert_eq!(score("emit"), 0);
+        assert_eq!(query_terms("doc")[0].score(&terms("dog"), 5, 3), 0);
+    }
+
+    #[test]
+    fn ranks_triggers_and_filters_notes_and_services() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = GwHome::at(dir.path());
+        let config = Config::parse("[servers.notion]\ncommand='a'\nalias='work'").unwrap();
+        for (file, body) in [
+            ("notion.md", "standup"),
+            (
+                "notion/prep.md",
+                "---\ntriggers: [standup]\n---\nPrepare a brief",
+            ),
+            ("gmail/standup.md", "Send status"),
+            ("standup.md", "General"),
+            ("other.md", "standup"),
+        ] {
+            let path = home.skills().join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        let hits = search_skills(&home, &config, "standup", Some("work"), 10);
+        assert_eq!(
+            hits.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
+            ["notion/prep", "standup"]
+        );
+        assert_eq!(search_skills(&home, &config, "standup", None, 10).len(), 4);
+        assert!(search_skills(&home, &config, "", None, 2).is_empty());
+    }
 
     #[test]
     fn finds_by_name_and_app() {
@@ -287,6 +470,13 @@ mod tests {
                 .map(|(s, t)| format!("{s}.{}", t.name))
                 .collect::<Vec<_>>()
         };
+        assert_eq!(top("schedule a meeting", None)[0], "calendar.create_event");
+        assert!(
+            top("emial", None)
+                .iter()
+                .any(|t| t.ends_with(".search_emails"))
+        );
+        assert!(top("calen", None)[0].starts_with("calendar."));
         assert_eq!(top("new meeting", None)[0], "calendar.create_event");
         assert_eq!(
             top("search work email", None)[0],

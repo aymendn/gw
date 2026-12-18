@@ -1257,6 +1257,7 @@ impl Gateway {
         let mut intros: Vec<(String, String)> = Vec::new();
         let mut intro_apps: HashSet<String> = HashSet::new();
 
+        let mut relevant = Vec::new();
         let multi = queries.len() > 1;
         for sq in &queries {
             let limit = match (sq.query.is_some(), multi) {
@@ -1268,6 +1269,15 @@ impl Gateway {
                 .service
                 .as_deref()
                 .map(|s| accounts::app_of(s).to_owned());
+            if let Some(query) = sq.query.as_deref().filter(|q| !q.trim().is_empty()) {
+                relevant.extend(crate::index::search_skills(
+                    &self.home,
+                    config,
+                    query,
+                    svc_app.as_deref(),
+                    2,
+                ));
+            }
             let hits = index.search(
                 config,
                 sq.query.as_deref().unwrap_or(""),
@@ -1326,6 +1336,23 @@ impl Gateway {
 
         if out.is_empty() {
             out.push_str("No matching tools. Try other words, or `service` alone.\n");
+        }
+
+        if !relevant.is_empty() {
+            relevant.sort_by_key(|hit| std::cmp::Reverse(hit.score));
+            let mut seen = HashSet::new();
+            out.push_str("\nRelevant skills (read with gw_skill):\n");
+            for hit in relevant.iter().filter(|h| seen.insert(&h.name)).take(2) {
+                let line: String = hit
+                    .description
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(110)
+                    .collect();
+                out.push_str(&format!("  {} — {line}\n", hit.name));
+            }
         }
 
         for (app, intro) in intros {
