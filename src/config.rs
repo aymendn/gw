@@ -326,7 +326,10 @@ impl Server {
             .iter()
             .chain(self.agents.values().flat_map(|a| &a.rules))
         {
-            ensure!(!rule.tool.is_empty(), "`rules` entry must have a non-empty `tool`");
+            ensure!(
+                !rule.tool.is_empty(),
+                "`rules` entry must have a non-empty `tool`"
+            );
             for (ptr, pred) in &rule.when {
                 ensure!(
                     ptr.starts_with('/'),
@@ -720,7 +723,12 @@ mod tests {
         assert_eq!(gmail.rules[1].effect, RuleEffect::Deny);
         assert_eq!(
             gmail.rules[1].when["/to"].in_list.as_deref(),
-            Some(&["ceo@company.com".to_string(), "board@company.com".to_string()][..])
+            Some(
+                &[
+                    "ceo@company.com".to_string(),
+                    "board@company.com".to_string()
+                ][..]
+            )
         );
 
         let claude = &gmail.agents["claude"];

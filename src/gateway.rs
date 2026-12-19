@@ -2294,11 +2294,7 @@ impl Gateway {
         }
         let sizes: Vec<usize> = results
             .iter()
-            .map(|v| {
-                v.get("result")
-                    .and_then(Value::as_str)
-                    .map_or(0, str::len)
-            })
+            .map(|v| v.get("result").and_then(Value::as_str).map_or(0, str::len))
             .collect();
         let sum: usize = sizes.iter().sum();
         if sum <= total_budget {
@@ -2392,8 +2388,7 @@ impl Gateway {
                 began,
                 message,
             } => {
-                let val =
-                    json!({"tool": logged_tool, "ok": false, "needs_auth": true, "message": message});
+                let val = json!({"tool": logged_tool, "ok": false, "needs_auth": true, "message": message});
                 self.record_call_audit(
                     client,
                     logged_tool,
@@ -2878,10 +2873,7 @@ url = "https://a.example/mcp"
 
         // Record a 15-minute session grant -> Allow.
         let key = session_grant_key("claude", "gmail", "send_email", &args);
-        gw.session_grants
-            .lock()
-            .unwrap()
-            .grant(key, Instant::now());
+        gw.session_grants.lock().unwrap().grant(key, Instant::now());
         let dec = gw
             .pre_call_check(
                 &cfg,

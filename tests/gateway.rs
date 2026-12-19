@@ -1020,9 +1020,7 @@ fn firewall_taint_escalates_writes_in_single_and_batch_calls() {
 
 #[test]
 fn firewall_can_be_disabled_in_config() {
-    let env = Env::new(
-        "confirm = \"off\"\n[firewall]\nenabled = false\n[servers.fake]\n$SERVER\n",
-    );
+    let env = Env::new("confirm = \"off\"\n[firewall]\nenabled = false\n[servers.fake]\n$SERVER\n");
     run(&env.home(), &["index"], "");
     env.stop();
     let mut c = env.client_named("no-fw", "no");

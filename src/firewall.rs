@@ -276,7 +276,10 @@ mod tests {
         });
         let err = check_outbound_args(&args, &secrets).unwrap_err();
         assert!(err.contains("stored secret"), "{err}");
-        assert!(!err.contains(&secret), "error must never echo secret: {err}");
+        assert!(
+            !err.contains(&secret),
+            "error must never echo secret: {err}"
+        );
 
         // Short secrets (< 8 chars) are ignored to avoid false positives.
         let ok_args = json!({"note": "this is a short message"});
