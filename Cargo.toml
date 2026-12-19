@@ -1,6 +1,6 @@
 [package]
 name = "gw"
-version = "0.3.1"
+version = "1.0.0"
 edition = "2024"
 description = "All your apps for every AI agent: silent until asked, nothing sent without your OK"
 license = "MIT"
