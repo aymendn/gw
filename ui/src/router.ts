@@ -19,14 +19,42 @@ function update() {
 addEventListener("popstate", update);
 addEventListener("hashchange", update);
 
-export function go(path: string, replace = false) {
+const mainPane = () => document.getElementById("main");
+
+export function scrollMainTop() {
+  mainPane()?.scrollTo({ top: 0 });
+}
+
+export function pinHeading(heading: HTMLElement | null) {
+  const pane = mainPane();
+  if (!pane || !heading) return;
+  const top =
+    heading.getBoundingClientRect().bottom -
+    pane.getBoundingClientRect().top +
+    parseFloat(getComputedStyle(heading).marginBottom);
+  if (top < 0) pane.scrollBy({ top });
+}
+
+/** Optional before-navigate guard (e.g., unsaved changes in a markdown editor). */
+type Guard = (nextPath: string) => boolean;
+let navGuard: Guard | null = null;
+export function setNavigationGuard(guard: Guard | null) {
+  navGuard = guard;
+}
+
+export function go(path: string, replace = false, force = false) {
   if (path === key) return;
+  if (!force && navGuard && !navGuard(path)) return;
+  const prevTop = current[0];
+  const nextParts = path.split("/").filter(Boolean);
+  const nextTop = nextParts[0];
   const url = path === "apps" ? location.pathname : `?p=${path}`;
   if (replace) history.replaceState(null, "", url);
   else history.pushState(null, "", url);
-  current = path.split("/").filter(Boolean);
+  current = nextParts;
   key = path;
-  if (!path.startsWith("apps/add") && !replace) scrollTo(0, 0);
+  // Preserve master-list scroll position when opening/switching/closing side panels within the same top tab.
+  if (prevTop !== nextTop && !replace) scrollMainTop();
   emit();
 }
 

@@ -54,10 +54,11 @@ export function Categories({ value, onChange }: { value: string; onChange: (s: s
 export function Snippet({ text }: { text: string }) {
   const [label, set] = useState("Copy");
   return (
-    <div className="line rounded-xl bg-default-100 p-3">
-      <pre className="min-w-0 flex-1 overflow-auto text-xs">{text}</pre>
+    <div className="line rounded-2xl border border-divider bg-default-100/75 p-3.5 dark:bg-content1">
+      <pre className="min-w-0 flex-1 overflow-auto font-mono text-xs leading-relaxed">{text}</pre>
       <Button
         variant="bordered"
+        size="sm"
         onClick={async () => {
           try {
             await navigator.clipboard.writeText(text);

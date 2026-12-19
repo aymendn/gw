@@ -159,23 +159,33 @@ function LocalLogo({ id }: { id: string }) {
 export default function AppIcon({
   name,
   small = false,
+  size,
   url,
+  className,
 }: {
   name: string;
   small?: boolean;
+  size?: "sm" | "md" | "lg";
   url?: string | null;
+  className?: string;
 }) {
   const raw = name.toLowerCase();
   const id = ALIASES[raw] ?? raw;
   const letter = (name.trim()[0] ?? "?").toUpperCase();
   const hasLocal = LOCAL_LOGOS.has(id);
+  const resolved = size ?? (small ? "sm" : "md");
 
   return (
     <span
       aria-hidden
       className={
-        "flex shrink-0 items-center justify-center overflow-hidden bg-default-50 font-semibold tracking-tight text-foreground ring-1 ring-inset ring-divider dark:bg-content1 " +
-        (small ? "size-7 rounded-lg text-xs" : "size-10 rounded-[10px] text-base")
+        "flex shrink-0 items-center justify-center overflow-hidden bg-content1 font-semibold tracking-tight text-foreground shadow-raised dark:bg-default-100 " +
+        (resolved === "sm"
+          ? "size-7 rounded-lg text-xs "
+          : resolved === "lg"
+            ? "size-12 rounded-2xl text-lg "
+            : "size-10 rounded-xl text-base ") +
+        (className ?? "")
       }
     >
       {hasLocal && !url ? (

@@ -146,7 +146,7 @@ export function RunProvider({ children }: { children: ReactNode }) {
         <button
           onClick={() => { pinned.current = true; setOpen(true); }}
           className={cn(
-            "fixed right-5 bottom-5 z-40 flex h-8 items-center gap-1.5 rounded-xl bg-term px-3 font-mono text-[11.5px] text-zinc-300 shadow-lg ring-1 ring-white/10 transition-[transform,opacity] duration-300 hover:text-white",
+            "fixed right-5 bottom-5 z-40 flex h-9 items-center gap-1.5 rounded-full bg-term px-3.5 font-mono text-[11.5px] text-zinc-300 shadow-lg ring-1 ring-white/10 transition-[transform,opacity] duration-300 hover:text-white",
             open ? "pointer-events-none translate-y-2 opacity-0" : "opacity-100",
           )}
           title="show the terminal ( ` )"

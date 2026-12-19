@@ -38,7 +38,7 @@ export default function Playground({ id, tool }: { id: string; tool: Tool }) {
     );
   return (
     <form
-      className="mb-4 space-y-3 rounded-xl border border-divider bg-content1 p-4"
+      className="mb-4 space-y-3 rounded-2xl border border-divider bg-default-50 p-4 dark:bg-default-50/70"
       onSubmit={async (e) => {
         e.preventDefault();
         fail("");

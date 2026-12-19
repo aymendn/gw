@@ -1,77 +1,24 @@
-import { DropdownMenu as Menu } from "radix-ui";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  ArrowUpRight,
-  BookOpen,
-  Check,
-  ChevronRight,
-  Download,
-  Ellipsis,
-  FileText,
-  Layers,
-  Plus,
-  Search,
-  Trash2,
-} from "lucide-react";
-import { api, del, plural, put, refreshAll, setCached, useApi, type SkillApp, type Skills as SkillsData } from "@/api";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowUpRight, BookOpen, ChevronRight, Download, FileText, Layers, Plus } from "lucide-react";
+import { plural, put, refreshAll, useApi, type SkillApp, type Skills as SkillsData } from "@/api";
 import { useRun } from "@/run";
-import { go } from "@/router";
+import { go, pinHeading, scrollMainTop } from "@/router";
 import { cn } from "@/lib/utils";
 import AppIcon from "@/components/AppIcon";
-import { Code } from "@/components/code";
+import { SplitWorkspace } from "@/components/SplitWorkspace";
+import { SkillEditorPanel } from "@/components/SkillEditorPanel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { ConfirmDialog, Dialog } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
-import { Card, Empty, Skeleton } from "@/components/ui/section";
+import { Dialog } from "@/components/ui/dialog";
+import { Input, SearchInput } from "@/components/ui/input";
+import { Segmented } from "@/components/ui/segmented";
+import { Empty, Skeleton } from "@/components/ui/section";
 import { Select } from "@/components/ui/select";
-
-type Pick = {
-  name: string;
-  shortName: string;
-  kind: "notes" | "skill" | "offered";
-  about?: string;
-  appId?: string;
-  appTitle?: string;
-};
 
 type ViewTab = "all" | "skills" | "notes" | "available";
 
 const NEW_SKILL = (title: string) =>
   `---\ndescription: What it's for. Agents see only this line until they need it.\n---\n\n# ${title}\n\n`;
-
-function findSkill(data: SkillsData, name: string): Pick | null {
-  for (const a of data.apps) {
-    const appTitle = a.title ?? a.app;
-    if (a.app === name) {
-      return { name, shortName: "Usage notes", kind: "notes", appId: a.app, appTitle };
-    }
-    const skill = a.skills.find((s) => s.name === name);
-    if (skill) {
-      return {
-        name,
-        shortName: skill.name.split("/").pop()!,
-        kind: "skill",
-        about: skill.about,
-        appId: a.app,
-        appTitle,
-      };
-    }
-    const offered = a.offered.find((o) => o.name === name);
-    if (offered) {
-      return {
-        name,
-        shortName: offered.name.split("/").pop()!,
-        kind: "offered",
-        about: offered.about,
-        appId: a.app,
-        appTitle,
-      };
-    }
-  }
-  const general = data.general.find((s) => s.name === name);
-  return general ? { name, shortName: general.name, kind: "skill", about: general.about } : null;
-}
 
 function normalizeSkillId(raw: string): string {
   return raw
@@ -100,23 +47,23 @@ export default function Skills({ name }: { name: string | null }) {
     setCreateOpen(true);
   };
 
-  if (name) {
-    return (
-      <>
-        <SkillDetail name={name} data={data} onNewSkill={openCreate} />
-        <NewSkillDialog
-          open={createOpen}
-          initialScope={createScope}
-          apps={data?.apps ?? []}
-          onClose={() => setCreateOpen(false)}
-        />
-      </>
-    );
-  }
-
   return (
     <>
-      <SkillsDirectory data={data} onNewSkill={openCreate} />
+      <SplitWorkspace
+        open={Boolean(name)}
+        detailKey={name}
+        detailLabel="Skill editor"
+        onClose={() => go("skills")}
+        detail={
+          name ? (
+            <SkillEditorPanel name={name} data={data} onClose={() => go("skills")} onNewSkill={openCreate} />
+          ) : null
+        }
+        master={(compact) => (
+          <SkillsDirectory data={data} activeName={name} compact={compact} onNewSkill={openCreate} />
+        )}
+      />
+
       <NewSkillDialog
         open={createOpen}
         initialScope={createScope}
@@ -129,9 +76,13 @@ export default function Skills({ name }: { name: string | null }) {
 
 function SkillsDirectory({
   data,
+  activeName,
+  compact,
   onNewSkill,
 }: {
   data?: SkillsData;
+  activeName: string | null;
+  compact: boolean;
   onNewSkill: (scope?: string) => void;
 }) {
   const run = useRun();
@@ -205,83 +156,83 @@ function SkillsDirectory({
     [filtered],
   );
 
-  const tabs: [ViewTab, string, number | undefined][] = [
-    ["all", "All", counts?.all],
-    ["skills", "Skills", counts?.skills],
-    ["notes", "App notes", counts?.notes],
-    ...(counts?.missing ? ([["available", "Available", counts.missing]] as [ViewTab, string, number][]) : []),
+  const tabOptions = [
+    { value: "all" as const, label: "All", count: counts?.all },
+    { value: "skills" as const, label: "Skills", count: counts?.skills },
+    { value: "notes" as const, label: compact ? "Notes" : "App notes", shortLabel: "Notes", count: counts?.notes },
+    ...(counts?.missing
+      ? [{ value: "available" as const, label: "Available", count: counts.missing }]
+      : []),
   ];
 
   const hasFilters = Boolean(query.trim()) || effectiveAppFilter !== "all";
   const emptyResults = filtered && filtered.apps.length === 0 && filtered.general.length === 0;
 
   return (
-    <div className="space-y-8">
-      <div ref={heading} className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-medium tracking-tight">Skills</h1>
-          <p className="mt-1 text-default-500">Instructions and playbooks agents read before using your apps</p>
+    <div className={cn(compact ? "space-y-4" : "space-y-6")}>
+      <div ref={heading} className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className={cn("font-semibold tracking-tight", compact ? "text-[19px]" : "text-[22px]")}>Skills</h1>
+          {!compact && (
+            <p className="mt-1 text-[13.5px] text-default-500">
+              Instructions and playbooks agents read before using your apps
+            </p>
+          )}
         </div>
-        <div className="line">
+        <div className="line shrink-0">
           {activeTab === "available" && allMissing.length > 1 && (
             <Button
               variant="bordered"
+              size="sm"
               onClick={async () => {
                 for (const m of allMissing) if (!(await run(["skills", "add", m])).ok) break;
               }}
             >
-              <Download />
-              Install all
+              <Download className="size-3.5" />
+              <span>Install all</span>
             </Button>
           )}
           <Button
             variant="solid"
+            size="sm"
             onClick={() =>
               onNewSkill(effectiveAppFilter !== "all" && effectiveAppFilter !== "general" ? effectiveAppFilter : "")
             }
           >
-            <Plus /> New skill
+            <Plus className="size-3.5" />
+            <span>{compact ? "New" : "New skill"}</span>
           </Button>
         </div>
       </div>
 
-      <div className="line sticky top-0 z-10 flex-wrap justify-between bg-background py-2">
-        <div className="segments">
-          {tabs.map(([id, label, count]) => (
-            <button
-              key={id}
-              className="max-sm:px-2 max-sm:text-xs"
-              aria-pressed={activeTab === id}
-              onClick={() => {
-                window.scrollTo(0, 0);
-                setTab(id);
-                setAppFilter("all");
-              }}
-            >
-              {label}
-              {count !== undefined && <span className="ml-1 text-default-500">{count}</span>}
-            </button>
-          ))}
-        </div>
-        <div className="line max-sm:w-full">
-          <label className="relative flex-1">
-            <Search className="pointer-events-none absolute left-3 top-2.5 size-4 text-default-500" />
-            <Input
-              placeholder="Search skills"
-              aria-label="Search skills"
-              className="pl-9 sm:w-60"
-              value={query}
-              onChange={(e) => {
-                setQuery(e.target.value);
-                const edge = heading.current?.getBoundingClientRect().bottom;
-                if (edge !== undefined && heading.current) {
-                  const top = edge + parseFloat(getComputedStyle(heading.current).marginBottom);
-                  if (top < 0) window.scrollBy(0, top);
-                }
-              }}
-            />
-          </label>
-        </div>
+      <div
+        className={cn(
+          "sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2.5 bg-background/95 py-2 backdrop-blur-md",
+          compact && "flex-col items-stretch",
+        )}
+      >
+        <Segmented
+          id="skills-view"
+          aria-label="Skills views"
+          size={compact ? "sm" : "default"}
+          value={activeTab}
+          onChange={(id) => {
+            scrollMainTop();
+            setTab(id);
+            setAppFilter("all");
+          }}
+          options={tabOptions}
+        />
+        <SearchInput
+          value={query}
+          onChange={(val) => {
+            setQuery(val);
+            pinHeading(heading.current);
+          }}
+          placeholder="Search skills"
+          ariaLabel="Search skills"
+          className={cn(compact ? "w-full" : "sm:max-w-60")}
+        />
       </div>
 
       {filterChoices.length > 0 && (
@@ -327,69 +278,87 @@ function SkillsDirectory({
               </Button>
             ) : activeTab === "notes" ? (
               <Button variant="bordered" onClick={() => go("apps/add")}>
-                <Plus /> Add app
+                <Plus className="size-4" /> Add app
               </Button>
             ) : (
               <Button variant="solid" onClick={() => onNewSkill()}>
-                <Plus /> Create your first skill
+                <Plus className="size-4" /> Create your first skill
               </Button>
             )}
           </div>
         </Empty>
       ) : activeTab === "notes" ? (
-        <div className="divide-y divide-divider border-t border-divider">
-          {filtered.apps.map(({ app, title }) => (
-            <button
-              key={app.app}
-              onClick={() => go(`skills/${app.app}`)}
-              className="group flex w-full items-center gap-3 py-4 text-left transition-colors hover:bg-default-100/50"
-            >
-              <AppIcon name={app.app} />
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-[14px] font-medium">{title}</span>
-                <span className="muted mt-0.5 block truncate">
-                  {app.notes
-                    ? `Personal instructions agents read before using ${title}`
-                    : `No notes yet — tell agents how you prefer to use ${title}`}
+        <div className="space-y-1">
+          {filtered.apps.map(({ app, title }) => {
+            const selected = activeName === app.app;
+            return (
+              <button
+                key={app.app}
+                aria-current={selected ? "true" : undefined}
+                onClick={() => go(`skills/${app.app}`)}
+                className={cn(
+                  "group flex w-full items-center gap-3 rounded-2xl px-3.5 py-3 text-left transition-all duration-150",
+                  selected
+                    ? "bg-default-100 shadow-raised dark:bg-default-200/75"
+                    : "hover:bg-default-100/65 dark:hover:bg-default-100/70",
+                )}
+              >
+                <AppIcon name={app.app} small={compact} />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-[14px] font-medium">{title}</span>
+                  <span className="muted mt-0.5 block truncate text-[12.5px]">
+                    {app.notes
+                      ? `Instructions read before using ${title}`
+                      : `No notes yet — tell agents how you use ${title}`}
+                  </span>
                 </span>
-              </span>
-              <Badge tone={app.notes ? "success" : "default"}>{app.notes ? "Configured" : "Empty"}</Badge>
-              <ChevronRight className="size-4 shrink-0 text-default-400 group-hover:text-foreground" />
-            </button>
-          ))}
+                <Badge tone={app.notes ? "success" : "default"}>{app.notes ? "Configured" : "Empty"}</Badge>
+                <ChevronRight
+                  className={cn(
+                    "size-4 shrink-0 transition-transform",
+                    selected
+                      ? "translate-x-0.5 text-foreground"
+                      : "text-default-400 group-hover:translate-x-0.5 group-hover:text-foreground",
+                  )}
+                />
+              </button>
+            );
+          })}
         </div>
       ) : (
-        <div className="space-y-8">
+        <div className={cn(compact ? "space-y-5" : "space-y-7")}>
           {filtered.apps.map(({ app, title, includeNotes, skills, offered, missing }) => (
             <section key={app.app}>
-              <div className="mb-2 flex items-center gap-2.5">
+              <div className="mb-2 flex items-center gap-2 px-1">
                 <AppIcon name={app.app} small />
-                <h2 className="truncate text-[15px] font-medium">{title}</h2>
-                <span className="text-xs text-default-400">
+                <h2 className="truncate text-[14.5px] font-semibold">{title}</h2>
+                <span className="text-xs text-default-400 tabular-nums">
                   {plural(skills.length + offered.length + (includeNotes ? 1 : 0) + missing.length, "item")}
                 </span>
-                <div className="ml-auto flex items-center gap-1">
+                <div className="ml-auto flex items-center gap-0.5">
                   <Button
                     variant="light"
                     size="sm"
-                    className="text-default-500"
+                    className="h-7 px-2 text-xs text-default-500"
                     onClick={() => onNewSkill(app.app)}
                   >
                     <Plus className="size-3.5" />
-                    <span className="max-sm:hidden">New skill</span>
+                    {!compact && <span className="max-sm:hidden">New skill</span>}
                   </Button>
-                  <Button
-                    variant="light"
-                    size="icon"
-                    title={`Open ${title}`}
-                    aria-label={`Open ${title}`}
-                    onClick={() => go(`apps/${app.app}`)}
-                  >
-                    <ArrowUpRight className="size-4" />
-                  </Button>
+                  {!compact && (
+                    <Button
+                      variant="light"
+                      size="icon-sm"
+                      title={`Open ${title} in Apps`}
+                      aria-label={`Open ${title} in Apps`}
+                      onClick={() => go(`apps/${app.app}`)}
+                    >
+                      <ArrowUpRight className="size-3.5" />
+                    </Button>
+                  )}
                 </div>
               </div>
-              <div className="divide-y divide-divider border-t border-divider">
+              <div className="space-y-1">
                 {includeNotes && (
                   <SkillRow
                     icon={<FileText className="size-4" />}
@@ -400,6 +369,8 @@ function SkillsDirectory({
                         : `Add preferences or rules for how agents should use ${title}`
                     }
                     badge={!app.notes ? <Badge>Empty</Badge> : undefined}
+                    selected={activeName === app.app}
+                    compact={compact}
                     onClick={() => go(`skills/${app.app}`)}
                   />
                 )}
@@ -409,6 +380,8 @@ function SkillsDirectory({
                     icon={<BookOpen className="size-4" />}
                     title={s.name.split("/").pop()!}
                     about={s.about || "Markdown playbook read by agents on demand"}
+                    selected={activeName === s.name}
+                    compact={compact}
                     onClick={() => go(`skills/${s.name}`)}
                   />
                 ))}
@@ -419,20 +392,25 @@ function SkillsDirectory({
                     title={s.name.split("/").pop()!}
                     about={s.about || `Provided directly by ${title}`}
                     badge={<Badge>Built-in</Badge>}
+                    selected={activeName === s.name}
+                    compact={compact}
                     onClick={() => go(`skills/${s.name}`)}
                   />
                 ))}
                 {missing.map((m) => (
-                  <div key={m} className="flex items-center gap-3 py-3.5">
-                    <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-dashed border-default-300 text-default-400">
+                  <div
+                    key={m}
+                    className="flex items-center gap-3 rounded-2xl border border-dashed border-divider px-3.5 py-3"
+                  >
+                    <span className="grid size-8 shrink-0 place-items-center rounded-xl bg-default-100 text-default-400">
                       <Download className="size-4" />
                     </span>
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
-                        <span className="truncate text-[14px] font-medium">{m.split("/").pop()}</span>
+                        <span className="truncate text-[13.5px] font-medium">{m.split("/").pop()}</span>
                         <Badge>Maker skill</Badge>
                       </div>
-                      <p className="muted truncate">Available to install from {title}’s maker</p>
+                      <p className="muted truncate text-[12.5px]">Available from {title}’s maker</p>
                     </div>
                     <Button variant="bordered" size="sm" onClick={() => run(["skills", "add", m])}>
                       <Download className="size-3.5" />
@@ -446,29 +424,38 @@ function SkillsDirectory({
 
           {filtered.general.length > 0 && (
             <section>
-              <div className="mb-2 flex items-center gap-2.5">
+              <div className="mb-2 flex items-center gap-2 px-1">
                 <span
                   aria-hidden
-                  className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-default-50 text-default-500 ring-1 ring-inset ring-divider dark:bg-content1"
+                  className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-content1 text-default-500 shadow-raised dark:bg-default-100"
                 >
                   <Layers className="size-3.5" />
                 </span>
-                <h2 className="truncate text-[15px] font-medium">General</h2>
-                <span className="text-xs text-default-400">{plural(filtered.general.length, "skill")}</span>
+                <h2 className="truncate text-[14.5px] font-semibold">General</h2>
+                <span className="text-xs text-default-400 tabular-nums">
+                  {plural(filtered.general.length, "skill")}
+                </span>
                 <div className="ml-auto flex items-center gap-1">
-                  <Button variant="light" size="sm" className="text-default-500" onClick={() => onNewSkill("")}>
+                  <Button
+                    variant="light"
+                    size="sm"
+                    className="h-7 px-2 text-xs text-default-500"
+                    onClick={() => onNewSkill("")}
+                  >
                     <Plus className="size-3.5" />
-                    <span className="max-sm:hidden">New skill</span>
+                    {!compact && <span className="max-sm:hidden">New skill</span>}
                   </Button>
                 </div>
               </div>
-              <div className="divide-y divide-divider border-t border-divider">
+              <div className="space-y-1">
                 {filtered.general.map((s) => (
                   <SkillRow
                     key={s.name}
                     icon={<BookOpen className="size-4" />}
                     title={s.name}
                     about={s.about || "General playbook available across any app"}
+                    selected={activeName === s.name}
+                    compact={compact}
                     onClick={() => go(`skills/${s.name}`)}
                   />
                 ))}
@@ -486,295 +473,55 @@ function SkillRow({
   title,
   about,
   badge,
+  selected,
+  compact,
   onClick,
 }: {
   icon: React.ReactNode;
   title: string;
   about: string;
   badge?: React.ReactNode;
+  selected: boolean;
+  compact: boolean;
   onClick: () => void;
 }) {
   return (
     <button
+      aria-current={selected ? "true" : undefined}
       onClick={onClick}
-      className="group flex w-full items-center gap-3 py-3.5 text-left transition-colors hover:bg-default-100/50"
+      className={cn(
+        "group flex w-full items-center gap-3 rounded-2xl px-3.5 py-2.5 text-left transition-all duration-150",
+        selected
+          ? "bg-default-100 shadow-raised dark:bg-default-200/75"
+          : "hover:bg-default-100/65 dark:hover:bg-default-100/70",
+      )}
     >
-      <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-default-100 text-default-500">
+      <span
+        className={cn(
+          "grid size-8 shrink-0 place-items-center rounded-xl transition-colors",
+          selected
+            ? "bg-content1 text-foreground shadow-card dark:bg-default-100"
+            : "bg-default-100 text-default-500 group-hover:bg-content1 group-hover:text-foreground",
+        )}
+      >
         {icon}
       </span>
       <span className="min-w-0 flex-1">
         <span className="flex items-center gap-2">
-          <span className="truncate text-[14px] font-medium">{title}</span>
+          <span className="truncate text-[13.5px] font-medium">{title}</span>
           {badge}
         </span>
-        <span className="muted mt-0.5 block truncate">{about}</span>
+        <span className={cn("muted mt-0.5 block truncate", compact ? "text-[12px]" : "text-[12.5px]")}>{about}</span>
       </span>
-      <ChevronRight className="size-4 shrink-0 text-default-400 group-hover:text-foreground" />
+      <ChevronRight
+        className={cn(
+          "size-4 shrink-0 transition-transform",
+          selected
+            ? "translate-x-0.5 text-foreground"
+            : "text-default-400 group-hover:translate-x-0.5 group-hover:text-foreground",
+        )}
+      />
     </button>
-  );
-}
-
-function SkillDetail({
-  name,
-  data,
-  onNewSkill,
-}: {
-  name: string;
-  data?: SkillsData;
-  onNewSkill: (scope?: string) => void;
-}) {
-  const menuTrigger = useRef<HTMLButtonElement>(null);
-  const [confirmDelete, setConfirmDelete] = useState(false);
-
-  if (!data) return <Skeleton rows={5} />;
-  const pick = findSkill(data, name);
-
-  if (!pick) {
-    return (
-      <div className="space-y-6">
-        <nav aria-label="Breadcrumb" className="line text-default-500 md:absolute md:top-6 md:left-8">
-          <button className="hover:text-foreground" onClick={() => go("skills")}>Skills</button>
-          <ChevronRight className="size-4 shrink-0" />
-          <span className="truncate text-foreground">{name}</span>
-        </nav>
-        <Empty>
-          <p>Skill “{name}” was not found.</p>
-          <div className="mt-4">
-            <Button variant="bordered" onClick={() => go("skills")}>Back to skills</Button>
-          </div>
-        </Empty>
-      </div>
-    );
-  }
-
-  // Sibling items in the same app (or general skills) for 1-click switching without a second sidebar.
-  const siblings: [string, string][] = pick.appId
-    ? (() => {
-        const app = data.apps.find((a) => a.app === pick.appId);
-        if (!app) return [];
-        return [
-          [app.app, "Usage notes"],
-          ...app.skills.map((s): [string, string] => [s.name, s.name.split("/").pop()!]),
-          ...app.offered.map((o): [string, string] => [o.name, `${o.name.split("/").pop()!} (built-in)`]),
-        ];
-      })()
-    : data.general.map((g): [string, string] => [g.name, g.name]);
-
-  const title = pick.kind === "notes" ? `${pick.appTitle} notes` : pick.shortName;
-  const subtitle =
-    pick.kind === "notes"
-      ? `Instructions agents read before using ${pick.appTitle}`
-      : pick.about || (pick.appTitle ? `Playbook for ${pick.appTitle}` : "General playbook for agents");
-
-  return (
-    <div className="space-y-6">
-      <nav aria-label="Breadcrumb" className="line flex-wrap text-default-500 md:absolute md:top-6 md:left-8">
-        <button className="hover:text-foreground" onClick={() => go("skills")}>Skills</button>
-        <ChevronRight className="size-4 shrink-0" />
-        {pick.appId && (
-          <>
-            <button className="hover:text-foreground" onClick={() => go(`apps/${pick.appId}`)}>
-              {pick.appTitle}
-            </button>
-            <ChevronRight className="size-4 shrink-0" />
-          </>
-        )}
-        <span className="truncate text-foreground">{pick.shortName}</span>
-      </nav>
-
-      <div className="line flex-wrap max-sm:gap-y-3">
-        {pick.appId ? (
-          <AppIcon name={pick.appId} />
-        ) : (
-          <span
-            aria-hidden
-            className="flex size-10 shrink-0 items-center justify-center rounded-[10px] bg-default-50 text-default-500 ring-1 ring-inset ring-divider dark:bg-content1"
-          >
-            <BookOpen className="size-5" />
-          </span>
-        )}
-        <div className="min-w-44 flex-1">
-          <div className="flex items-center gap-2">
-            <h1 className="truncate text-xl font-medium tracking-tight">{title}</h1>
-            {pick.kind === "offered" && <Badge>Built-in</Badge>}
-          </div>
-          <p className="muted truncate" title={subtitle}>{subtitle}</p>
-        </div>
-
-        <div className="line ml-auto">
-          {siblings.length > 1 && (
-            <Select
-              label={pick.appTitle ? `Switch ${pick.appTitle} skill` : "Switch skill"}
-              value={pick.name}
-              options={siblings}
-              onChange={(next) => go(`skills/${next}`, true)}
-              className="max-w-48"
-            />
-          )}
-          <Menu.Root>
-            <Menu.Trigger asChild>
-              <Button
-                ref={menuTrigger}
-                variant="light"
-                size="icon"
-                aria-label="Skill actions"
-                className="data-[state=open]:bg-default-200"
-              >
-                <Ellipsis />
-              </Button>
-            </Menu.Trigger>
-            <Menu.Portal>
-              <Menu.Content align="end" sideOffset={5} collisionPadding={10} className="popup min-w-48">
-                {pick.appId && (
-                  <Menu.Item className="menu-item" onSelect={() => go(`apps/${pick.appId}`)}>
-                    <ArrowUpRight className="size-4" />
-                    Open {pick.appTitle}
-                  </Menu.Item>
-                )}
-                <Menu.Item className="menu-item" onSelect={() => onNewSkill(pick.appId ?? "")}>
-                  <Plus className="size-4" />
-                  New skill
-                </Menu.Item>
-                {pick.kind === "skill" && (
-                  <>
-                    <Menu.Separator className="my-1 border-t border-divider" />
-                    <Menu.Item
-                      className="menu-item text-danger-ink data-highlighted:bg-danger/10"
-                      onSelect={() => setConfirmDelete(true)}
-                    >
-                      <Trash2 className="size-4" />
-                      Delete skill
-                    </Menu.Item>
-                  </>
-                )}
-              </Menu.Content>
-            </Menu.Portal>
-          </Menu.Root>
-        </div>
-      </div>
-
-      <ConfirmDialog
-        open={confirmDelete}
-        returnFocus={menuTrigger.current}
-        onClose={() => setConfirmDelete(false)}
-        title="Delete skill?"
-        action="Delete skill"
-        onConfirm={async () => {
-          await del(`/skill?name=${encodeURIComponent(pick.name)}`);
-          await refreshAll();
-          go("skills", true);
-        }}
-      >
-        This permanently removes <span className="font-mono text-foreground">{pick.name}</span> from your skill library.
-      </ConfirmDialog>
-
-      {pick.kind === "offered" ? (
-        <Card className="space-y-3 p-6">
-          <div className="flex items-center gap-2 font-mono text-[12.5px] text-default-500">
-            <span>{pick.name}</span>
-            <Badge>Read-only</Badge>
-          </div>
-          {pick.about && <p className="text-[14px] leading-relaxed">{pick.about}</p>}
-          <p className="muted">
-            This skill is provided directly by {pick.appTitle ?? "the app"} itself, so agents can use it automatically
-            and there is nothing to edit or download locally.
-          </p>
-        </Card>
-      ) : (
-        <Editor key={pick.name} pick={pick} />
-      )}
-    </div>
-  );
-}
-
-function Editor({ pick }: { pick: Pick }) {
-  const path = `/skill?name=${encodeURIComponent(pick.name)}`;
-  const { data } = useApi<{ text: string }>(path);
-  const [text, setText] = useState<string | null>(data?.text ?? null);
-  const [status, setStatus] = useState("");
-  const pending = useRef<string | null>(null);
-  const timer = useRef(0);
-
-  useEffect(() => {
-    if (text === null && data) setText(data.text);
-  }, [data, text]);
-
-  const flush = useCallback(async () => {
-    clearTimeout(timer.current);
-    const value = pending.current;
-    if (value === null) return;
-    pending.current = null;
-    setCached(path, { text: value });
-    setStatus("saving");
-    try {
-      await put("/skill", { name: pick.name, text: value });
-      setStatus("saved");
-      api<SkillsData>("/skills")
-        .then((fresh) => setCached("/skills", fresh))
-        .catch(() => {});
-    } catch (e) {
-      setStatus((e as Error).message);
-    }
-  }, [path, pick.name]);
-
-  useEffect(() => () => { flush(); }, [flush]);
-
-  const change = (value: string) => {
-    setText(value);
-    pending.current = value;
-    setStatus("");
-    clearTimeout(timer.current);
-    timer.current = window.setTimeout(flush, 500);
-  };
-
-  const hint =
-    pick.kind === "notes"
-      ? `How do you like ${pick.appTitle} used? Write it in plain words. Agents read this before they use ${pick.appTitle}.`
-      : "";
-
-  const isError = Boolean(status) && status !== "saving" && status !== "saved";
-
-  return (
-    <Card className="flex h-[64dvh] min-h-80 flex-col sm:h-[max(420px,calc(100dvh-250px))]">
-      <div className="flex h-10 shrink-0 items-center gap-3 border-b border-divider px-4 font-mono text-[12px]">
-        <span className="min-w-0 truncate text-default-500">
-          <span className="hidden sm:inline">~/.gw/skills/</span>
-          <span className="text-foreground">{pick.kind === "notes" ? `${pick.name}.md` : pick.name}</span>
-        </span>
-        <span
-          role="status"
-          className={cn(
-            "ml-auto flex shrink-0 items-center gap-1.5 font-sans text-[12px] text-default-400",
-            isError && "text-danger-ink",
-          )}
-        >
-          {status === "saving" && "Saving…"}
-          {status === "saved" && (
-            <>
-              <Check className="size-3.5 text-success-ink" />
-              Saved
-            </>
-          )}
-          {isError && status}
-        </span>
-      </div>
-      {text === null ? (
-        <div className="flex-1" />
-      ) : (
-        <Code value={text} language="markdown" onChange={change} onBlur={flush} onSave={flush} placeholder={hint} />
-      )}
-      <div className="flex min-h-8 shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-t border-divider px-4 font-mono text-[10.5px] text-default-400">
-        <span>
-          <kbd>⌘S</kbd> save now
-        </span>
-        <span>auto-saves as you type</span>
-        <span className="ml-auto hidden sm:inline">
-          {pick.kind === "notes"
-            ? `read automatically before using ${pick.appTitle}`
-            : "description in frontmatter tells agents when to load this"}
-        </span>
-      </div>
-    </Card>
   );
 }
 
@@ -843,7 +590,7 @@ function NewSkillDialog({
           <p className="muted mt-1">Create a markdown playbook agents can load when needed.</p>
         </div>
         {apps.length > 0 && (
-          <label className="block text-sm">
+          <label className="block text-[13px] font-medium">
             App
             <Select
               label="App"
@@ -857,7 +604,7 @@ function NewSkillDialog({
             />
           </label>
         )}
-        <label className="block text-sm">
+        <label className="block text-[13px] font-medium">
           Skill name
           <Input
             data-initial-focus

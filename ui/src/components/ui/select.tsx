@@ -14,7 +14,7 @@ type Props = {
 export function Select({ label, value, options, onChange, className, required }: Props) {
   return (
     <S.Root required={required} value={value ? "v:" + value : required ? "" : "empty"} onValueChange={v => onChange(v === "empty" ? "" : v.slice(2))}>
-      <S.Trigger aria-label={label} className={cn("field flex min-w-0 items-center justify-between gap-3 text-foreground data-[state=open]:border-default-400 [&>span]:truncate", className)}>
+      <S.Trigger aria-label={label} className={cn("field flex min-w-0 items-center justify-between gap-2.5 text-foreground data-[state=open]:border-default-300 data-[state=open]:bg-content1 data-[state=open]:shadow-raised [&>span]:truncate", className)}>
         <S.Value placeholder="Choose…" />
         <S.Icon asChild><ChevronDown className="size-4 shrink-0 text-default-500" /></S.Icon>
       </S.Trigger>

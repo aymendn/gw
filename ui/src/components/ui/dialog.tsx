@@ -23,7 +23,7 @@ export function Dialog({ open, onClose, title, children, className, wide, return
   return (
     <D.Root open={open} onOpenChange={(o) => !o && onClose()}>
       <D.Portal>
-        <D.Overlay className="fixed inset-0 z-40 grid place-items-center bg-black/35 p-3 dark:bg-black/55 data-[state=open]:animate-overlay-in data-[state=closed]:animate-overlay-out">
+        <D.Overlay className="fixed inset-0 z-50 grid place-items-center bg-black/30 p-3 backdrop-blur-[2px] dark:bg-black/55 data-[state=open]:animate-overlay-in data-[state=closed]:animate-overlay-out">
           <D.Content
             aria-describedby={undefined}
             onOpenAutoFocus={(e) => {
@@ -38,13 +38,17 @@ export function Dialog({ open, onClose, title, children, className, wide, return
             }}
             onInteractOutside={(e) => (e.target as HTMLElement).closest("[data-console]") && e.preventDefault()}
             className={cn(
-              "relative min-w-0 w-full max-h-[calc(100dvh-2rem)] overflow-hidden rounded-[18px] bg-content1 shadow-dialog outline-none data-[state=closed]:animate-dialog-out data-[state=open]:animate-dialog-in",
-              wide ? "max-w-[580px]" : "max-w-[460px]", className,
+              "relative min-w-0 w-full max-h-[calc(100dvh-2rem)] overflow-hidden rounded-[22px] bg-content1 shadow-dialog outline-none data-[state=closed]:animate-dialog-out data-[state=open]:animate-dialog-in",
+              wide ? "max-w-[600px]" : "max-w-[460px]",
+              className,
             )}
           >
             <D.Title className="sr-only">{title}</D.Title>
             <div className="max-h-[inherit] overflow-y-auto overscroll-contain">{children}</div>
-            <D.Close className="absolute top-3 right-3 grid size-8 place-items-center rounded-full bg-content1 text-default-500 hover:bg-default-200 hover:text-foreground" aria-label="Close">
+            <D.Close
+              className="absolute top-3.5 right-3.5 grid size-8 place-items-center rounded-full bg-content1 text-default-400 hover:bg-default-100 hover:text-foreground"
+              aria-label="Close"
+            >
               <X className="size-4" />
             </D.Close>
           </D.Content>
@@ -54,7 +58,15 @@ export function Dialog({ open, onClose, title, children, className, wide, return
   );
 }
 
-export function ConfirmDialog({ open, onClose, title, children, action, onConfirm, returnFocus }: Props & {
+export function ConfirmDialog({
+  open,
+  onClose,
+  title,
+  children,
+  action,
+  onConfirm,
+  returnFocus,
+}: Props & {
   action: string;
   onConfirm: () => void;
 }) {
@@ -62,17 +74,38 @@ export function ConfirmDialog({ open, onClose, title, children, action, onConfir
     <Dialog open={open} onClose={onClose} title={title} returnFocus={returnFocus}>
       <div className="p-6">
         <h2 className="pr-9">{title}</h2>
-        <div className="muted mt-3 break-words">{children}</div>
+        <div className="muted mt-2.5 break-words">{children}</div>
         <div className="mt-6 flex flex-wrap justify-end gap-2">
-          <Button data-initial-focus variant="bordered" size="md" onClick={onClose}>Cancel</Button>
-          <Button variant="danger" size="md" onClick={() => { onClose(); onConfirm(); }}>{action}</Button>
+          <Button data-initial-focus variant="bordered" size="md" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button
+            variant="danger"
+            size="md"
+            onClick={() => {
+              onClose();
+              onConfirm();
+            }}
+          >
+            {action}
+          </Button>
         </div>
       </div>
     </Dialog>
   );
 }
 
-export function NameDialog({ open, title, children, action, placeholder, value, onChange, onClose, onSubmit }: Props & {
+export function NameDialog({
+  open,
+  title,
+  children,
+  action,
+  placeholder,
+  value,
+  onChange,
+  onClose,
+  onSubmit,
+}: Props & {
   action: string;
   placeholder: string;
   value: string;
@@ -81,19 +114,32 @@ export function NameDialog({ open, title, children, action, placeholder, value, 
 }) {
   return (
     <Dialog open={open} onClose={onClose} title={title}>
-      <form className="space-y-4 p-6" onSubmit={event => {
-        event.preventDefault();
-        if (value.trim()) onSubmit(value);
-      }}>
+      <form
+        className="space-y-4 p-6"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (value.trim()) onSubmit(value);
+        }}
+      >
         <h2 className="pr-9">{title}</h2>
-        <label className="block">
+        <label className="block text-sm">
           Name
-          <Input data-initial-focus required value={value} placeholder={placeholder} onChange={e => onChange(e.target.value)} />
+          <Input
+            data-initial-focus
+            required
+            value={value}
+            placeholder={placeholder}
+            onChange={(e) => onChange(e.target.value)}
+          />
         </label>
         <p className="muted">{children}</p>
         <div className="flex justify-end gap-2">
-          <Button type="button" variant="bordered" size="md" onClick={onClose}>Cancel</Button>
-          <Button type="submit" variant="solid" size="md" disabled={!value.trim()}>{action}</Button>
+          <Button type="button" variant="bordered" size="md" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button type="submit" variant="solid" size="md" disabled={!value.trim()}>
+            {action}
+          </Button>
         </div>
       </form>
     </Dialog>

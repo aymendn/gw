@@ -158,7 +158,7 @@ export default function AddDialog({ preset, onClose }: { preset: string | null; 
   return (
     <div ref={step} key="search" className="flex h-[min(600px,calc(100dvh-2rem))] flex-col">
       <h2 className="shrink-0 px-5 pt-5 pb-4 pr-14">Add an app</h2>
-      <div className="field mx-5 flex h-10 shrink-0 items-center gap-2.5 focus-within:border-default-400">
+      <div className="mx-5 flex h-10 shrink-0 items-center gap-2.5 rounded-full border border-transparent bg-foreground/[0.045] px-3.5 transition-[background-color,border-color,box-shadow] duration-200 focus-within:border-default-300 focus-within:bg-content1 focus-within:shadow-raised focus-within:ring-2 focus-within:ring-primary/20 dark:bg-white/[0.06] dark:focus-within:bg-content1">
         <Search className="size-4 shrink-0 text-default-400" />
         <input
           data-initial-focus
@@ -230,7 +230,7 @@ export default function AddDialog({ preset, onClose }: { preset: string | null; 
               tabIndex={-1}
               onPointerMove={e => { if (e.pointerType === "mouse" && sel !== i) setSel(i); }}
               className={cn(
-                "flex min-h-16 w-full items-center gap-3 rounded-[10px] px-3 py-2 text-left focus-visible:outline-offset-[-2px]",
+                "flex min-h-16 w-full items-center gap-3 rounded-2xl px-3 py-2 text-left focus-visible:outline-offset-[-2px]",
                 sel === i && "bg-default-100 dark:bg-default-200",
               )}
             >
@@ -251,15 +251,15 @@ export default function AddDialog({ preset, onClose }: { preset: string | null; 
           </div>
         )}
       </div>
-      <div className="hidden shrink-0 items-center gap-4 border-t border-divider px-5 py-3 text-xs text-default-500 sm:flex">
-        <span>
-          <kbd>↑↓</kbd> move
+      <div className="hidden shrink-0 items-center gap-4 border-t border-divider px-5 py-3 text-xs text-default-400 sm:flex">
+        <span className="inline-flex items-center gap-1.5">
+          <kbd className="kbd-key">↑↓</kbd> move
         </span>
-        <span>
-          <kbd>↵</kbd> select
+        <span className="inline-flex items-center gap-1.5">
+          <kbd className="kbd-key">↵</kbd> select
         </span>
-        <span>
-          <kbd>esc</kbd> close
+        <span className="inline-flex items-center gap-1.5">
+          <kbd className="kbd-key">esc</kbd> close
         </span>
         <span className="ml-auto">MCP URL or owner/repo</span>
       </div>

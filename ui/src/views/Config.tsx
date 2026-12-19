@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, ChevronRight, Code2, Plus, SlidersHorizontal, X } from "lucide-react";
+import { AlertTriangle, Check, ChevronRight, Code2, KeyRound, Plus, Save, SlidersHorizontal, X } from "lucide-react";
 import {
   api,
+  dotOf,
   patch,
   put,
   refreshAll,
@@ -17,13 +18,12 @@ import { go, useRoute } from "@/router";
 import { Card, Dot, Label } from "@/components/ui/section";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Segmented } from "@/components/ui/segmented";
 import { Switch } from "@/components/ui/switch";
 import { Code } from "@/components/code";
 import { Dialog } from "@/components/ui/dialog";
-import { dotOf } from "@/api";
-
 import Keys from "./Keys";
-import { KeyRound } from "lucide-react";
+
 type Tab = "keys" | "code" | "configuration";
 
 export default function Config({ secrets }: { secrets: boolean }) {
@@ -34,14 +34,13 @@ export default function Config({ secrets }: { secrets: boolean }) {
   const { data: state } = useApi<State>("/state");
   const { data: keys } = useApi<string[]>("/keys");
   const [text, setText] = useState<string | null>(data?.text ?? null);
+  const [savedText, setSavedText] = useState<string | null>(data?.text ?? null);
   const [status, setStatus] = useState("");
-  // Bumped when the file changes from outside the editor, to show the new text.
   const [version, setVersion] = useState(0);
   const [newPath, setNewPath] = useState("");
   const [idleInput, setIdleInput] = useState("");
   const [exitInput, setExitInput] = useState("");
   const [confirmingAuto, setConfirmingAuto] = useState(false);
-  const timer = useRef(0);
   const dirty = useRef(false);
   const latest = useRef("");
   const known = useRef({ servers: [] as string[], keys: [] as string[] });
@@ -50,6 +49,7 @@ export default function Config({ secrets }: { secrets: boolean }) {
   useEffect(() => {
     if (text === null && data) {
       setText(data.text);
+      setSavedText(data.text);
       latest.current = data.text;
     }
   }, [data, text]);
@@ -61,8 +61,6 @@ export default function Config({ secrets }: { secrets: boolean }) {
     }
   }, [settings?.idle_minutes, settings?.exit_minutes]);
 
-  useEffect(() => () => clearTimeout(timer.current), []);
-
   const syncFromDisk = async () => {
     const [freshConfig, freshSettings] = await Promise.all([
       api<{ text: string }>("/config"),
@@ -71,6 +69,7 @@ export default function Config({ secrets }: { secrets: boolean }) {
     setCached("/config", freshConfig);
     setCached("/settings", freshSettings);
     setText(freshConfig.text);
+    setSavedText(freshConfig.text);
     latest.current = freshConfig.text;
     dirty.current = false;
     setVersion((v) => v + 1);
@@ -78,19 +77,19 @@ export default function Config({ secrets }: { secrets: boolean }) {
   };
 
   const save = async () => {
-    clearTimeout(timer.current);
     const value = latest.current;
+    setStatus("saving");
     try {
       await put("/config", { text: value });
       dirty.current = false;
+      setSavedText(value);
       setCached("/config", { text: value });
       setStatus("saved");
       await refreshAll();
     } catch (e) {
-      // Half-typed is fine: it's saved once it's valid again.
       const raw = (e as Error).message;
       const m = raw.match(/line (\d+), column \d+[\s\S]*\^\s*([^|]+?)\s*$/);
-      setStatus(`not saved yet · ${m ? `line ${m[1]}: ${m[2]}` : raw}`);
+      setStatus(`not saved · ${m ? `line ${m[1]}: ${m[2]}` : raw}`);
     }
   };
 
@@ -166,44 +165,31 @@ export default function Config({ secrets }: { secrets: boolean }) {
   const useWhen: UseWhen = settings?.use_when ?? state?.use_when ?? "asked";
   const confirmMode: ConfirmMode = settings?.confirm ?? "deny";
   const paths = settings?.path ?? [];
+  const codeDirty = text !== null && savedText !== null && text !== savedText;
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center gap-3">
-        <div
-          role="tablist"
+      <div className="flex flex-wrap items-center gap-3">
+        <Segmented
+          id="config-tabs"
           aria-label="Config view"
-          className="segments"
-        >
-          {(
-            [
-              ["configuration", "Configuration", SlidersHorizontal],
-              ["code", "Code", Code2],
-              ["keys", "Secrets", KeyRound],
-            ] as const
-          ).map(([id, label, Icon]) => {
-            const active = tab === id;
-            return (
-              <button
-                key={id}
-                role="tab"
-                aria-selected={active}
-                onClick={() => switchTab(id)}
-                className="flex items-center gap-1.5 max-sm:px-2"
-              >
-                <Icon className="size-3.5" />
-                {label}
-              </button>
-            );
-          })}
-        </div>
+          value={tab}
+          onChange={switchTab}
+          options={[
+            { value: "configuration", label: "Configuration", icon: <SlidersHorizontal /> },
+            { value: "code", label: "Code", icon: <Code2 /> },
+            { value: "keys", label: "Secrets", icon: <KeyRound /> },
+          ]}
+        />
         <span
           className={cn(
-            "ml-auto truncate font-mono text-[11.5px] text-default-400",
-            status && status !== "saved" && "text-warning-ink",
+            "ml-auto inline-flex items-center gap-1.5 truncate text-xs text-default-400",
+            status === "saved" && "text-success-ink",
+            status && status !== "saved" && status !== "saving" && "text-warning-ink",
           )}
           title={status}
         >
+          {status === "saved" && <Check className="size-3.5" />}
           {status}
         </span>
       </div>
@@ -211,9 +197,28 @@ export default function Config({ secrets }: { secrets: boolean }) {
       {tab === "keys" ? (
         <Keys />
       ) : tab === "code" ? (
-        <Card className="flex h-[calc(100dvh-clamp(64px,10dvh,98px)-145px)] min-h-80 flex-col">
-          <div className="flex h-10 shrink-0 items-center gap-2 border-b border-divider px-4 font-mono text-[11.5px]">
-            <span className="text-default-500">~/.gw/</span>config.toml
+        <Card className="flex h-[max(420px,calc(100dvh-290px))] min-h-80 flex-col">
+          <div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-divider bg-default-50/70 px-4 dark:bg-default-50/40">
+            <span className="font-mono text-[12px]">
+              <span className="text-default-500">~/.gw/</span>config.toml
+            </span>
+            <div className="flex items-center gap-2">
+              {codeDirty && (
+                <span className="inline-flex items-center gap-1.5 text-xs text-warning-ink">
+                  <span className="size-1.5 rounded-full bg-warning" />
+                  Unsaved
+                </span>
+              )}
+              <Button
+                variant={codeDirty ? "solid" : "bordered"}
+                size="sm"
+                disabled={!codeDirty || status === "saving"}
+                onClick={save}
+              >
+                <Save className="size-3.5" />
+                <span>{status === "saving" ? "Saving…" : "Save"}</span>
+              </Button>
+            </div>
           </div>
           {text === null ? (
             <div className="flex-1" />
@@ -225,22 +230,22 @@ export default function Config({ secrets }: { secrets: boolean }) {
               known={() => known.current}
               onSave={save}
               onChange={(value) => {
+                setText(value);
                 latest.current = value;
-                dirty.current = true;
-                setStatus("");
-                clearTimeout(timer.current);
-                timer.current = window.setTimeout(save, 700);
+                dirty.current = value !== savedText;
+                if (status === "saved") setStatus("");
               }}
             />
           )}
-          <div className="flex min-h-8 shrink-0 flex-wrap items-center gap-x-4 border-t border-divider px-4 font-mono text-[10.5px] text-default-400">
-            <span>
-              <kbd>ctrl space</kbd> suggest
+          <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-x-4 border-t border-divider bg-default-50/60 px-4 text-[11px] text-default-400 dark:bg-default-50/40">
+            <span className="inline-flex items-center gap-1.5">
+              <kbd className="kbd-key">⌃ Space</kbd>
+              <span>suggest</span>
             </span>
-            <span>
-              <kbd>⌘S</kbd> save now
+            <span className="inline-flex items-center gap-1.5">
+              <kbd className="kbd-key">⌘S</kbd>
+              <span>save</span>
             </span>
-            <span>saves by itself once it's valid</span>
           </div>
         </Card>
       ) : (
@@ -262,11 +267,7 @@ export default function Config({ secrets }: { secrets: boolean }) {
                     )}
                   </p>
                 </div>
-                <div
-                  role="radiogroup"
-                  aria-label="When agents use gw"
-                  className="choice"
-                >
+                <div role="radiogroup" aria-label="When agents use gw" className="choice">
                   {(
                     [
                       ["asked", "when I say gw"],
@@ -291,12 +292,7 @@ export default function Config({ secrets }: { secrets: boolean }) {
               <div className="flex flex-wrap items-center justify-between gap-4 max-lg:flex-col max-lg:items-start">
                 <div className="min-w-0 flex-1">
                   <div className="text-[14px] font-medium">Write tools</div>
-                  <p
-                    className={cn(
-                      "mt-0.5 text-[13px] text-default-500",
-                      confirmMode === "off" && "text-danger-ink",
-                    )}
-                  >
+                  <p className={cn("mt-0.5 text-[13px] text-default-500", confirmMode === "off" && "text-danger-ink")}>
                     {confirmMode === "deny" &&
                       "Read-only: agents only see tools that read. Tools that send, change, or delete are hidden, as if they didn't exist."}
                     {confirmMode === "dialog" && "Ask me on screen before anything is sent, changed, or deleted."}
@@ -305,11 +301,7 @@ export default function Config({ secrets }: { secrets: boolean }) {
                     A tool's own setting (in its app) wins over this.
                   </p>
                 </div>
-                <div
-                  role="radiogroup"
-                  aria-label="Write tools"
-                  className="choice"
-                >
+                <div role="radiogroup" aria-label="Write tools" className="choice">
                   {(
                     [
                       ["deny", "read-only"],
@@ -347,8 +339,18 @@ export default function Config({ secrets }: { secrets: boolean }) {
             <div className="settings-list">
               {(
                 [
-                  ["remote_idle_minutes", "Remote idle timeout", "Close idle connections to remote MCP servers after this many minutes.", "minutes"],
-                  ["max_response_chars", "Max response size", "Truncate tool outputs longer than this many characters.", "characters"],
+                  [
+                    "remote_idle_minutes",
+                    "Remote idle timeout",
+                    "Close idle connections to remote MCP servers after this many minutes.",
+                    "minutes",
+                  ],
+                  [
+                    "max_response_chars",
+                    "Max response size",
+                    "Truncate tool outputs longer than this many characters.",
+                    "characters",
+                  ],
                 ] as const
               ).map(([field, label, description, unit]) => (
                 <div key={field} className="flex items-center justify-between gap-4">
@@ -422,7 +424,7 @@ export default function Config({ secrets }: { secrets: boolean }) {
                 </div>
               </div>
 
-              <div className="py-3.5">
+              <div>
                 <div className="text-[14px] font-medium">Extra PATH folders</div>
                 <p className="mt-0.5 text-[13px] text-default-500">
                   Folders searched first when launching local MCP server commands.
@@ -432,7 +434,7 @@ export default function Config({ secrets }: { secrets: boolean }) {
                     {paths.map((dir) => (
                       <span
                         key={dir}
-                        className="inline-flex max-w-full break-all items-center gap-1.5 rounded-lg bg-default-100 px-2.5 py-1 font-mono text-[11.5px] text-foreground"
+                        className="inline-flex max-w-full break-all items-center gap-1.5 rounded-full bg-default-100 px-3 py-1 font-mono text-[11.5px] text-foreground"
                       >
                         {dir}
                         <button
@@ -447,7 +449,7 @@ export default function Config({ secrets }: { secrets: boolean }) {
                     ))}
                   </div>
                 )}
-                <div className="mt-2.5 flex gap-2">
+                <div className="mt-3 flex gap-2">
                   <Input
                     value={newPath}
                     onChange={(e) => setNewPath(e.target.value)}
@@ -457,11 +459,11 @@ export default function Config({ secrets }: { secrets: boolean }) {
                   />
                   <Button
                     type="button"
-                    variant="flat"
+                    variant="solid"
                     size="sm"
                     onClick={addPath}
                     disabled={!newPath.trim()}
-                    className="h-9 shrink-0 rounded-xl px-3"
+                    className="h-9 shrink-0 px-3.5"
                   >
                     <Plus className="size-3.5" />
                     Add
@@ -482,7 +484,7 @@ export default function Config({ secrets }: { secrets: boolean }) {
                       <div className="flex items-center gap-2">
                         <span className="truncate text-[14px] font-medium">{app.title ?? app.id}</span>
                         {app.alias && (
-                          <span className="rounded-md bg-default-100 px-1.5 py-0.5 font-mono text-[10.5px] text-default-500">
+                          <span className="rounded-full bg-default-100 px-2 py-0.5 font-mono text-[10.5px] text-default-500">
                             {app.alias}
                           </span>
                         )}
@@ -494,7 +496,7 @@ export default function Config({ secrets }: { secrets: boolean }) {
                       variant="light"
                       size="sm"
                       onClick={() => go(`apps/${app.id}`)}
-                      className="rounded-lg px-2 text-default-500 hover:text-foreground"
+                      className="px-2.5 text-default-500 hover:text-foreground"
                     >
                       Rules
                       <ChevronRight className="size-3.5" />
@@ -506,6 +508,7 @@ export default function Config({ secrets }: { secrets: boolean }) {
           )}
         </div>
       )}
+
       <AutoAcceptDialog
         open={confirmingAuto}
         onClose={() => setConfirmingAuto(false)}
@@ -539,7 +542,7 @@ function AutoAcceptDialog({
           <span className="grid size-8 place-items-center rounded-xl bg-danger/15 text-danger-ink">
             <AlertTriangle className="size-4" />
           </span>
-          <h2 className="text-[15px] font-semibold">Turn on auto-accept?</h2>
+          <h2 className="text-[15.5px] font-semibold">Turn on auto-accept?</h2>
         </div>
         <div className="mt-4 space-y-2 text-[13px] text-foreground/85">
           <p>
@@ -556,7 +559,7 @@ function AutoAcceptDialog({
             Each app needs your approval again once before it runs with auto-accept on.
           </p>
         </div>
-        <label className="mt-5 flex cursor-pointer items-start gap-2.5 rounded-xl bg-danger/10 px-3 py-2.5 text-[12.5px]">
+        <label className="mt-5 flex cursor-pointer items-start gap-2.5 rounded-2xl bg-danger/10 px-3.5 py-3 text-[12.5px]">
           <input
             type="checkbox"
             checked={understood}
@@ -570,7 +573,7 @@ function AutoAcceptDialog({
             Cancel
           </Button>
           <Button variant="danger-flat" size="md" disabled={!understood} onClick={onConfirm}>
-            <AlertTriangle />
+            <AlertTriangle className="size-3.5" />
             Turn on auto-accept
           </Button>
         </div>
